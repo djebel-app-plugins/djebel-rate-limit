@@ -66,6 +66,10 @@ class Djebel_Plugin_Rate_Limit
         'count_successes' => 1,
     ];
 
+    // The status a turned-away request gets unless its rule sets over_limit_http_code: unavailable
+    // for now, with Retry-After telling a real caller when to come back.
+    const DEFAULT_OVER_LIMIT_HTTP_CODE = 503;
+
     const CODE_NO_ROUTE = 'app.plugin.rate_limit.no_route';
     const CODE_NO_CALLER = 'app.plugin.rate_limit.no_caller';
     const CODE_OVER_LIMIT = 'app.plugin.rate_limit.over_limit';
@@ -122,13 +126,16 @@ class Djebel_Plugin_Rate_Limit
                 'rule' => $check_res_obj->rule,
                 'over_key' => $check_res_obj->over_key,
                 'count' => $check_res_obj->count,
+                'retry_after' => $check_res_obj->retry_after,
                 'dry_run' => $is_dry_run,
             ];
 
             // Logged at the crossing only, the first request the budget turns away in its window,
-            // so a caller who keeps going does not write a line per request.
+            // so a caller who keeps going does not write a line per request. The request id is the
+            // one the answer shows, so a caller's report leads to this line.
             if ($check_res_obj->count == $check_res_obj->max_requests) {
                 $log_data = $blocked_ctx;
+                $log_data['req_id'] = Dj_App_Util::reqId();
                 unset($log_data['req_params']['user_id']);
 
                 Dj_App_Log::info($log_data, __METHOD__);
@@ -182,21 +189,25 @@ class Djebel_Plugin_Rate_Limit
     }
 
     /**
-     * Ends a request that is over its budget: HTTP 429 with a message that carries the request's ref,
-     * as JSON in headless and as a plain page otherwise, the way djebel answers a missing page. A
-     * headless request under a rule that asks for one gets a fake success instead, so a brute-force
-     * tool cannot tell a block from a real answer; a page has no answer to fake.
-     * FILTER_OVER_LIMIT_ANSWER lets a site shape it, such as one that answers in its own format.
-     * Sends the answer and exits.
-     * @param array $params rule, req_params, over_key, count, dry_run
+     * Ends a request that is over its budget: the rule's over_limit_http_code, 503 by default, with
+     * Retry-After set to the seconds left in the window and a message that carries the request's
+     * ref. The answer is JSON for a headless or AJAX request and a plain page
+     * otherwise, the way djebel answers a missing page. A JSON request under a rule that asks for
+     * one gets a fake success instead, so a brute-force tool cannot tell a block from a real answer;
+     * a page has no answer to fake. FILTER_OVER_LIMIT_ANSWER gets res_obj, http_code and headers to
+     * shape it, such as a site that answers in its own format. Sends the answer and exits.
+     * @param array $params rule, req_params, over_key, count, retry_after, dry_run
      * @return void
      */
     public function answerOverLimit($params = [])
     {
         $rule = Dj_App_Util::getField('rule', $params, []);
-        $is_headless = Dj_App_Env::isHeadless();
-        $is_fake_success = $is_headless && !empty($rule['over_limit_fake_success']);
+        $retry_after = Dj_App_Util::getField('retry_after', $params, 0);
+        $req_obj = Dj_App_Request::getInstance();
+        $is_json = Dj_App_Env::isHeadless() || $req_obj->isAjax();
+        $is_fake_success = $is_json && !empty($rule['over_limit_fake_success']);
         $res_obj = new Dj_App_Result();
+        $headers = [];
 
         if ($is_fake_success) {
             $res_obj->status(true);
@@ -207,27 +218,37 @@ class Djebel_Plugin_Rate_Limit
 
             $res_obj->msg($over_limit_msg);
             $res_obj->code(Djebel_Plugin_Rate_Limit::CODE_OVER_LIMIT);
-            $http_code = 429;
+            $http_code = empty($rule['over_limit_http_code']) ? Djebel_Plugin_Rate_Limit::DEFAULT_OVER_LIMIT_HTTP_CODE : $rule['over_limit_http_code'];
+
+            if ($retry_after > 0) {
+                $headers['Retry-After'] = $retry_after;
+            }
         }
 
         $answer = [
             'res_obj' => $res_obj,
             'http_code' => $http_code,
+            'headers' => $headers,
         ];
 
         $filtered_answer = Dj_App_Hooks::applyFilter(Djebel_Plugin_Rate_Limit::FILTER_OVER_LIMIT_ANSWER, $answer, $params);
         $answer_res_obj = $filtered_answer['res_obj'];
-        $req_obj = Dj_App_Request::getInstance();
+        $answer_headers = $filtered_answer['headers'];
 
-        if ($is_headless) {
+        if ($is_json) {
             $json_params = [
                 'http_code' => $filtered_answer['http_code'],
+                'headers' => $answer_headers,
             ];
 
             $req_obj->json($answer_res_obj, $json_params);
         } else {
             $response_res_obj = $req_obj->getResult();
             $response_res_obj->status(false);
+
+            foreach ($answer_headers as $header_name => $header_value) {
+                $req_obj->setHeader($header_name, $header_value);
+            }
 
             $req_obj->setResponseCode($filtered_answer['http_code']);
             $req_obj->setContent($answer_res_obj->msg);
@@ -332,7 +353,8 @@ class Djebel_Plugin_Rate_Limit
      * already made.
      * @param array $params module, sub_module, action, ip, user_id, now
      * @return Dj_App_Result over_limit, over_key (ip, subnet, user or ''), rule (with its name),
-     *                       count and max_requests (the counter that went over, 0 when none did)
+     *                       count, max_requests and retry_after (the counter that went over and
+     *                       the seconds left in its window, 0 when none did)
      */
     public function check($params = [])
     {
@@ -342,6 +364,7 @@ class Djebel_Plugin_Rate_Limit
         $res_obj->rule = [];
         $res_obj->count = 0;
         $res_obj->max_requests = 0;
+        $res_obj->retry_after = 0;
 
         $route = $this->buildRoute($params);
 
@@ -375,6 +398,7 @@ class Djebel_Plugin_Rate_Limit
                 $res_obj->over_key = $key_type;
                 $res_obj->count = $count;
                 $res_obj->max_requests = $counter_rec['max_requests'];
+                $res_obj->retry_after = $counter_rec['ttl'];
 
                 break;
             }
@@ -533,6 +557,12 @@ class Djebel_Plugin_Rate_Limit
             $is_count_successes = Dj_App_Util::isEnabled($count_successes);
             $is_over_limit_fake_success = Dj_App_Util::isEnabled($over_limit_fake_success);
             $is_dry_run = Dj_App_Util::isEnabled($dry_run);
+            $over_limit_http_code = Dj_App_Util::getField('over_limit_http_code', $merged_rule, Djebel_Plugin_Rate_Limit::DEFAULT_OVER_LIMIT_HTTP_CODE);
+
+            // Anything outside the error range would tell the caller the request went through.
+            if ($over_limit_http_code < 400 || $over_limit_http_code > 599) {
+                $over_limit_http_code = Djebel_Plugin_Rate_Limit::DEFAULT_OVER_LIMIT_HTTP_CODE;
+            }
 
             $ready_rules[$rule_name] = [
                 'pattern' => $pattern,
@@ -541,6 +571,7 @@ class Djebel_Plugin_Rate_Limit
                 'subnet_max_requests_multiplier' => $subnet_max_requests_multiplier,
                 'count_successes' => $is_count_successes,
                 'over_limit_fake_success' => $is_over_limit_fake_success,
+                'over_limit_http_code' => $over_limit_http_code,
                 'dry_run' => $is_dry_run,
             ];
         }

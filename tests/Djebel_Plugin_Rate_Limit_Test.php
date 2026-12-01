@@ -215,6 +215,30 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
         self::$blocked_log[] = $ctx;
     }
 
+    public static $answer_log = [];
+
+    public function recordOverLimitAnswer($answer, $ctx = [])
+    {
+        self::$answer_log[] = $answer;
+
+        return $answer;
+    }
+
+    /**
+     * The listener that sets a rule's own HTTP code, and one outside the error range.
+     * @param array $rules
+     * @param array $ctx
+     * @return array
+     */
+    public function filterRulesAddOwnHttpCodes($rules, $ctx = [])
+    {
+        $new_rules = $rules;
+        $new_rules['not_found'] = [ 'pattern' => 'hidden/*', 'max_requests' => 5, 'over_limit_http_code' => 404, ];
+        $new_rules['not_an_error'] = [ 'pattern' => 'odd/*', 'max_requests' => 5, 'over_limit_http_code' => 200, ];
+
+        return $new_rules;
+    }
+
     public function interceptAppExit($ctx = [])
     {
         throw new Dj_App_Exception('app_exit_intercepted');
@@ -319,6 +343,7 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
             'subnet_max_requests_multiplier' => self::DEFAULT_SUBNET_MAX_REQUESTS_MULTIPLIER,
             'count_successes' => false,
             'over_limit_fake_success' => true,
+            'over_limit_http_code' => 503,
             'dry_run' => false,
         ];
 
@@ -456,6 +481,7 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
             'subnet_max_requests_multiplier' => self::DEFAULT_SUBNET_MAX_REQUESTS_MULTIPLIER,
             'count_successes' => true,
             'over_limit_fake_success' => false,
+            'over_limit_http_code' => 503,
             'dry_run' => false,
         ];
 
@@ -486,6 +512,7 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
             'subnet_max_requests_multiplier' => self::DEFAULT_SUBNET_MAX_REQUESTS_MULTIPLIER,
             'count_successes' => false,
             'over_limit_fake_success' => true,
+            'over_limit_http_code' => 503,
             'dry_run' => false,
         ];
 
@@ -778,7 +805,8 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
 
     /**
      * Pins the guard answering a headless caller over its budget: a JSON failure with the plugin's
-     * code and a message that carries the request's ref, and no count for the request turned away.
+     * code and a message that carries the request's ref, HTTP 503 with Retry-After, and no count for
+     * the request turned away.
      */
     public function testGuardRequestAnswersACallerOverItsBudget()
     {
@@ -788,7 +816,30 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
         $this->assertFalse($answer['decoded']['status']);
         $this->assertSame(Djebel_Plugin_Rate_Limit::CODE_OVER_LIMIT, $answer['decoded']['code']);
         $this->assertStringContainsString('(ref: ', $answer['decoded']['msg']);
+        $this->assertSame(503, $answer['answered']['http_code']);
+        $this->assertGreaterThan(0, $answer['answered']['headers']['Retry-After']);
         $this->assertFalse($answer['is_count_added'], 'a request turned away is not counted');
+    }
+
+    /**
+     * Pins a rule's own over_limit_http_code reaching the rule, and a code outside the error range
+     * falling back to 503, since a 2xx would tell the caller the request went through.
+     */
+    public function testGetRulesTakesARulesOwnHttpCode()
+    {
+        $rate_limit_obj = Djebel_Plugin_Rate_Limit::getInstance();
+        Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddOwnHttpCodes' ]);
+
+        try {
+            $rules = $rate_limit_obj->getRules();
+        } finally {
+            $is_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddOwnHttpCodes' ]);
+        }
+
+        $this->assertSame(404, $rules['not_found']['over_limit_http_code']);
+        $this->assertSame(503, $rules['not_an_error']['over_limit_http_code']);
+        $this->assertSame(503, $rules['sign_in']['over_limit_http_code'], 'a rule that sets none takes 503');
+        $this->assertTrue($is_removed);
     }
 
     /**
@@ -805,18 +856,19 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
     }
 
     /**
-     * Pins a page site's caller over its budget getting a plain 429 page with the request's ref, the
-     * way djebel answers a missing page, even under a rule that asks for a fake success: a page has
-     * no answer to fake.
+     * Pins a page site's caller over its budget getting a plain 503 page with the request's ref and
+     * a Retry-After header, the way djebel answers a missing page, even under a rule that asks for a
+     * fake success: a page has no answer to fake.
      */
-    public function testGuardRequestAnswersAPageWithA429()
+    public function testGuardRequestAnswersAPageWithA503()
     {
         $answer = $this->guardOverTheBudget('filterRulesAddExactAuth', '0');
 
         $this->assertSame('app_exit_intercepted', $answer['exit_msg']);
-        $this->assertSame(429, $answer['response_code']);
+        $this->assertSame(503, $answer['response_code']);
         $this->assertStringContainsString('Too many requests', $answer['body']);
         $this->assertStringContainsString('(ref: ', $answer['body']);
+        $this->assertGreaterThan(0, $answer['page_retry_after']);
         $this->assertFalse($answer['is_count_added']);
     }
 
@@ -856,8 +908,11 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
         $auth_params = [ 'module' => 'users', 'action' => 'auth', 'ip' => '203.0.113.50', 'now' => self::NOW, ];
         $exit_msg = '';
 
+        self::$answer_log = [];
+
         Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, $rules_listener ]);
         Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_REQUEST_PARAMS, [ $this, 'filterRequestParamsAuth' ]);
+        Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_OVER_LIMIT_ANSWER, [ $this, 'recordOverLimitAnswer' ], 100);
         Dj_App_Hooks::addAction('app.exit', [ $this, 'interceptAppExit' ]);
         $previous_headless_word = $this->switchHeadless($headless_word);
         ob_start();
@@ -870,29 +925,37 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
         } finally {
             $body = ob_get_clean();
             $response_code = $req_obj->getResponseCode();
+            $response_headers = $req_obj->getHeaders();
             $is_count_added = Dj_App_Hooks::removeShutdownAction([ $rate_limit_obj, 'countRequest' ]);
             $response_res_obj->status(true);
             $req_obj->resetContentOutput();
             $req_obj->clearContent();
+            $req_obj->removeHeader('Retry-After');
             $restore_headless_word = $previous_headless_word === false ? null : $previous_headless_word;
             $this->switchHeadless($restore_headless_word);
             $is_exit_removed = Dj_App_Hooks::removeAction('app.exit', [ $this, 'interceptAppExit' ]);
+            $is_answer_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_OVER_LIMIT_ANSWER, [ $this, 'recordOverLimitAnswer' ], 100);
             $is_params_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_REQUEST_PARAMS, [ $this, 'filterRequestParamsAuth' ]);
             $is_rules_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, $rules_listener ]);
         }
 
         $this->assertTrue($count_results[1]->counted, 'the caller reached its budget');
         $this->assertTrue($is_exit_removed);
+        $this->assertTrue($is_answer_removed);
         $this->assertTrue($is_params_removed);
         $this->assertTrue($is_rules_removed);
 
         $decoded = Dj_App_String_Util::jsonDecode($body);
+        $answered = empty(self::$answer_log) ? [] : self::$answer_log[0];
+        $page_retry_after = empty($response_headers['Retry-After']) ? 0 : $response_headers['Retry-After'];
 
         $answer = [
             'exit_msg' => $exit_msg,
             'body' => $body,
             'decoded' => $decoded,
+            'answered' => $answered,
             'response_code' => $response_code,
+            'page_retry_after' => $page_retry_after,
             'is_count_added' => $is_count_added,
         ];
 
