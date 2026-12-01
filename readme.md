@@ -138,6 +138,7 @@ sign_in.pattern = "*/auth|*/login"
 sign_in.max_requests = 20
 sign_in.count_successes = 0
 sign_in.over_limit_fake_success = 1
+
 any.pattern = "*"
 any.max_requests = 1200
 ```
@@ -166,8 +167,11 @@ users_delete.pattern = "users/delete"
 users_delete.max_requests = 10
 users_delete.count_successes = 0
 users_delete.over_limit_fake_success = 1
+
 sign_in.max_requests = 5
 ```
+
+A blank line between rules keeps each one readable as a block.
 
 Project specifics belong there, never in this plugin.
 
