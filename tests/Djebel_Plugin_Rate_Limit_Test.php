@@ -148,6 +148,21 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
     }
 
     /**
+     * The listener for a site that tells a caller about the limit: the exact users/auth rule with a
+     * budget of two that answers with an error naming the limit.
+     * @param array $rules
+     * @param array $ctx
+     * @return array
+     */
+    public function filterRulesAddExactAuthReveal($rules, $ctx = [])
+    {
+        $new_rules = $rules;
+        $new_rules['users_auth'] = [ 'pattern' => 'users/auth', 'max_requests' => 2, 'count_successes' => 0, 'over_limit_reveal' => 1, ];
+
+        return $new_rules;
+    }
+
+    /**
      * The listener for a dry run on one rule: the exact users/auth rule, watched only.
      * @param array $rules
      * @param array $ctx
@@ -343,6 +358,7 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
             'subnet_max_requests_multiplier' => self::DEFAULT_SUBNET_MAX_REQUESTS_MULTIPLIER,
             'count_successes' => false,
             'over_limit_fake_success' => true,
+            'over_limit_reveal' => false,
             'over_limit_http_code' => 503,
             'dry_run' => false,
         ];
@@ -481,6 +497,7 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
             'subnet_max_requests_multiplier' => self::DEFAULT_SUBNET_MAX_REQUESTS_MULTIPLIER,
             'count_successes' => true,
             'over_limit_fake_success' => false,
+            'over_limit_reveal' => false,
             'over_limit_http_code' => 503,
             'dry_run' => false,
         ];
@@ -512,6 +529,7 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
             'subnet_max_requests_multiplier' => self::DEFAULT_SUBNET_MAX_REQUESTS_MULTIPLIER,
             'count_successes' => false,
             'over_limit_fake_success' => true,
+            'over_limit_reveal' => false,
             'over_limit_http_code' => 503,
             'dry_run' => false,
         ];
@@ -804,9 +822,9 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
     }
 
     /**
-     * Pins the guard answering a headless caller over its budget: a JSON failure with the plugin's
-     * code and a message that carries the request's ref, HTTP 503 with Retry-After, and no count for
-     * the request turned away.
+     * Pins the guard answering a headless caller over its budget with as little as possible: a
+     * JSON failure with no code, a plain message that names no limit but carries the request's
+     * ref, HTTP 503 and no Retry-After, and no count for the request turned away.
      */
     public function testGuardRequestAnswersACallerOverItsBudget()
     {
@@ -814,11 +832,26 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
 
         $this->assertSame('app_exit_intercepted', $answer['exit_msg']);
         $this->assertFalse($answer['decoded']['status']);
-        $this->assertSame(Djebel_Plugin_Rate_Limit::CODE_OVER_LIMIT, $answer['decoded']['code']);
+        $this->assertEmpty($answer['decoded']['code'], 'the answer names no limit');
         $this->assertStringContainsString('(ref: ', $answer['decoded']['msg']);
+        $this->assertStringNotContainsString('Too many', $answer['decoded']['msg']);
         $this->assertSame(503, $answer['answered']['http_code']);
-        $this->assertGreaterThan(0, $answer['answered']['headers']['Retry-After']);
+        $this->assertEmpty($answer['answered']['headers'], 'no Retry-After tells the caller when to come back');
         $this->assertFalse($answer['is_count_added'], 'a request turned away is not counted');
+    }
+
+    /**
+     * Pins a rule that asks for it telling the caller about the limit: the plugin's code, a
+     * message naming it with the request's ref, and Retry-After.
+     */
+    public function testGuardRequestNamesTheLimitWhereTheRuleAsks()
+    {
+        $answer = $this->guardOverTheBudget('filterRulesAddExactAuthReveal', '1');
+
+        $this->assertSame(Djebel_Plugin_Rate_Limit::CODE_OVER_LIMIT, $answer['decoded']['code']);
+        $this->assertStringContainsString('Too many requests', $answer['decoded']['msg']);
+        $this->assertStringContainsString('(ref: ', $answer['decoded']['msg']);
+        $this->assertGreaterThan(0, $answer['answered']['headers']['Retry-After']);
     }
 
     /**
@@ -856,9 +889,9 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
     }
 
     /**
-     * Pins a page site's caller over its budget getting a plain 503 page with the request's ref and
-     * a Retry-After header, the way djebel answers a missing page, even under a rule that asks for a
-     * fake success: a page has no answer to fake.
+     * Pins a page site's caller over its budget getting a plain 503 page that names no limit,
+     * carries the request's ref and sends no Retry-After, the way djebel answers a missing page,
+     * even under a rule that asks for a fake success: a page has no answer to fake.
      */
     public function testGuardRequestAnswersAPageWithA503()
     {
@@ -866,9 +899,10 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
 
         $this->assertSame('app_exit_intercepted', $answer['exit_msg']);
         $this->assertSame(503, $answer['response_code']);
-        $this->assertStringContainsString('Too many requests', $answer['body']);
+        $this->assertStringContainsString('Request failed', $answer['body']);
         $this->assertStringContainsString('(ref: ', $answer['body']);
-        $this->assertGreaterThan(0, $answer['page_retry_after']);
+        $this->assertStringNotContainsString('Too many', $answer['body']);
+        $this->assertEmpty($answer['page_retry_after'], 'no Retry-After tells the caller when to come back');
         $this->assertFalse($answer['is_count_added']);
     }
 

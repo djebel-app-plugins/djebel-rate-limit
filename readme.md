@@ -19,13 +19,15 @@ loads, not from an init listener of its own, which would run too late.
 2. It checks the caller's budget. Over it, `app.plugin.rate_limit.action.blocked` fires with the
    params, the rule, the counter that went over and `dry_run`. The first request turned away in a
    window is logged.
-3. Over the budget, it answers and stops the request with the rule's `over_limit_http_code`, 503 by
-   default, a `Retry-After` header with the seconds left in the window, and a message that says
-   there were too many requests and carries the request's ref, the same ref the log line has. The
-   answer is JSON
-   with the code `app.plugin.rate_limit.over_limit` in headless or for an AJAX request, and a plain
-   page otherwise, the way djebel answers a missing page. A JSON request under a rule that asks for
-   one gets a fake success instead; a page has no answer to fake.
+3. Over the budget, it answers and stops the request with as little as it can: the rule's
+   `over_limit_http_code`, 503 by default, no code, no `Retry-After`, and "Request failed. Please
+   try again later." with the request's ref, the same ref the log line has. A caller that knew it
+   was limited, or when the window ends, could pace itself just under the budget. A rule with
+   `over_limit_reveal` gets the code `app.plugin.rate_limit.over_limit`, "Too many requests" and
+   `Retry-After` with the seconds left in the window, for a site whose callers should know. The
+   answer is JSON in headless or for an AJAX request, and a plain page otherwise, the way djebel
+   answers a missing page. A JSON request under a rule that asks for one gets a fake success
+   instead; a page has no answer to fake.
    `app.plugin.rate_limit.filter.over_limit_answer` gets `res_obj`, `http_code` and `headers` to
    shape it, such as a site that answers in its own format.
 4. A request it lets through is counted once the client has the response, from an `app/shutdown`
@@ -113,6 +115,7 @@ Each rule has a name and these fields, written as the name, a dot and the field
 | `count_successes` | a successful request spends the budget too; off, only failures count |
 | `over_limit_fake_success` | over the limit, the caller answers with a fake success |
 | `over_limit_http_code` | over the limit, the HTTP status, 400 to 599; 503 when left out or outside that range |
+| `over_limit_reveal` | over the limit, the answer names the limit and sends `Retry-After`; off, it says only that the request failed |
 | `dry_run` | over the limit, the request is reported and goes on |
 
 The flags take `1`, `true`, `yes` or `on`, and a flag left out is off. A signed-in user gets `max_requests` of their own. A

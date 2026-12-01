@@ -192,9 +192,10 @@ class Djebel_Plugin_Rate_Limit
     }
 
     /**
-     * Ends a request that is over its budget: the rule's over_limit_http_code, 503 by default, with
-     * Retry-After set to the seconds left in the window and a message that carries the request's
-     * ref. The answer is JSON for a headless or AJAX request and a plain page
+     * Ends a request that is over its budget: the rule's over_limit_http_code, 503 by default, and
+     * a plain "request failed" message that carries the request's ref and names no limit. A rule
+     * with over_limit_reveal gets the plugin's code, "Too many requests" and Retry-After set to the
+     * seconds left in the window. The answer is JSON for a headless or AJAX request and a plain page
      * otherwise, the way djebel answers a missing page. A JSON request under a rule that asks for
      * one gets a fake success instead, so a brute-force tool cannot tell a block from a real answer;
      * a page has no answer to fake. FILTER_OVER_LIMIT_ANSWER gets res_obj, http_code and headers to
@@ -217,14 +218,24 @@ class Djebel_Plugin_Rate_Limit
             $http_code = 200;
         } else {
             $req_id = Dj_App_Util::reqId();
-            $over_limit_msg = sprintf('Too many requests. Please try again later. (ref: %s)', $req_id);
-
-            $res_obj->msg($over_limit_msg);
-            $res_obj->code(Djebel_Plugin_Rate_Limit::CODE_OVER_LIMIT);
             $http_code = empty($rule['over_limit_http_code']) ? Djebel_Plugin_Rate_Limit::DEFAULT_OVER_LIMIT_HTTP_CODE : $rule['over_limit_http_code'];
 
-            if ($retry_after > 0) {
-                $headers['Retry-After'] = $retry_after;
+            // Naming the limit tells a caller it is being limited, and Retry-After tells it when to
+            // come back, so a script can pace itself just under the budget; only a rule that asks
+            // gets either.
+            if (!empty($rule['over_limit_reveal'])) {
+                $over_limit_msg = sprintf('Too many requests. Please try again later. (ref: %s)', $req_id);
+
+                $res_obj->msg($over_limit_msg);
+                $res_obj->code(Djebel_Plugin_Rate_Limit::CODE_OVER_LIMIT);
+
+                if ($retry_after > 0) {
+                    $headers['Retry-After'] = $retry_after;
+                }
+            } else {
+                $failed_msg = sprintf('Request failed. Please try again later. (ref: %s)', $req_id);
+
+                $res_obj->msg($failed_msg);
             }
         }
 
@@ -478,15 +489,17 @@ class Djebel_Plugin_Rate_Limit
      * then by the rules filter, each merged over the defaults (the
      * file's, overridden by the site's, then by the defaults filter), so a rule sets only what
      * differs. Each comes back with int max_requests, window_seconds and
-     * subnet_max_requests_multiplier, and boolean count_successes, over_limit_fake_success and
-     * dry_run, however the file or a listener spelled them. A rule without a pattern or a budget limits
+     * subnet_max_requests_multiplier, boolean count_successes, over_limit_fake_success,
+     * over_limit_reveal and dry_run, and an over_limit_http_code from 400 to 599, however the file or
+     * a listener spelled them. A rule without a pattern or a budget limits
      * nothing and is left out, so a listener switches a rule off with a max_requests of 0; one
      * left without a positive window or multiplier is left out too.
      * A defaults file that cannot be read, or holds nothing, is logged; FALLBACK_DEFAULTS then
      * stands in for its defaults section, and the filter's rules are all that is left.
      * @param array $ctx route
      * @return array rule name => pattern, max_requests, window_seconds,
-     *               subnet_max_requests_multiplier, count_successes, over_limit_fake_success, dry_run
+     *               subnet_max_requests_multiplier, count_successes, over_limit_fake_success,
+     *               over_limit_reveal, over_limit_http_code, dry_run
      */
     public function getRules($ctx = [])
     {
@@ -556,9 +569,11 @@ class Djebel_Plugin_Rate_Limit
 
             $count_successes = Dj_App_Util::getField('count_successes', $merged_rule);
             $over_limit_fake_success = Dj_App_Util::getField('over_limit_fake_success', $merged_rule);
+            $over_limit_reveal = Dj_App_Util::getField('over_limit_reveal', $merged_rule);
             $dry_run = Dj_App_Util::getField('dry_run', $merged_rule);
             $is_count_successes = Dj_App_Util::isEnabled($count_successes);
             $is_over_limit_fake_success = Dj_App_Util::isEnabled($over_limit_fake_success);
+            $is_over_limit_reveal = Dj_App_Util::isEnabled($over_limit_reveal);
             $is_dry_run = Dj_App_Util::isEnabled($dry_run);
             $over_limit_http_code = Dj_App_Util::getField('over_limit_http_code', $merged_rule, Djebel_Plugin_Rate_Limit::DEFAULT_OVER_LIMIT_HTTP_CODE);
 
@@ -574,6 +589,7 @@ class Djebel_Plugin_Rate_Limit
                 'subnet_max_requests_multiplier' => $subnet_max_requests_multiplier,
                 'count_successes' => $is_count_successes,
                 'over_limit_fake_success' => $is_over_limit_fake_success,
+                'over_limit_reveal' => $is_over_limit_reveal,
                 'over_limit_http_code' => $over_limit_http_code,
                 'dry_run' => $is_dry_run,
             ];
