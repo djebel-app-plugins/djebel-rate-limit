@@ -17,15 +17,22 @@ text_domain: djebel-plugin-rate-limit
 license: gpl2
 */
 
-// The caller asks before a route runs and tells it after:
+// The plugin guards every request itself, a page or a headless one (guardRequest()); a site names
+// the route, the IP and the user through app.plugin.rate_limit.filter.request_params, added when its
+// own plugin file loads, since the guard runs first on app.core.init. Code can also ask and tell:
 //   $rate_limit_obj = Djebel_Plugin_Rate_Limit::getInstance();
-//   $check_res_obj = $rate_limit_obj->check($req_params);   // over_limit, over_key, rule
+//   $check_res_obj = $rate_limit_obj->check($req_params);   // over_limit, over_key, rule, count
 //   $count_res_obj = $rate_limit_obj->count($req_params);   // after the response, with is_success
 // $req_params: module, sub_module (optional), action, ip, user_id (optional), is_success (count).
 // A pre-defined / custom implementation wins: if the class already exists, don't redeclare.
 if (class_exists('Djebel_Plugin_Rate_Limit')) {
     return;
 }
+
+// Priority 1, ahead of the default 20, so a request over its budget is turned away before any
+// other plugin's init listener acts on it, a sign-in form handling the POST say.
+$rate_limit_obj = Djebel_Plugin_Rate_Limit::getInstance();
+Dj_App_Hooks::addAction('app.core.init', [$rate_limit_obj, 'guardRequest'], 1);
 
 /**
  * Request budgets per route. A route is <module>[.<sub_module>]/<action>, matched with case,
@@ -34,6 +41,10 @@ if (class_exists('Djebel_Plugin_Rate_Limit')) {
 class Djebel_Plugin_Rate_Limit
 {
     const FILTER_RULES = 'app.plugin.rate_limit.filter.rules';
+    const FILTER_DEFAULTS = 'app.plugin.rate_limit.filter.defaults';
+    const FILTER_REQUEST_PARAMS = 'app.plugin.rate_limit.filter.request_params';
+    const FILTER_OVER_LIMIT_ANSWER = 'app.plugin.rate_limit.filter.over_limit_answer';
+    const ACTION_BLOCKED = 'app.plugin.rate_limit.action.blocked';
 
     // The cache dir the counters live in, so removeAll() on it clears every counter and nothing
     // else.
@@ -43,7 +54,7 @@ class Djebel_Plugin_Rate_Limit
     // section per rule, its name after the prefix. The site's options hold the same sections,
     // under OPTIONS_KEY.
     const DEFAULT_RULES_FILE = 'default_rules.ini';
-    const OPTIONS_KEY = 'plugins.djebel-plugin-rate-limit';
+    const OPTIONS_KEY = 'plugins.djebel-rate-limit';
     const DEFAULTS_SECTION = self::OPTIONS_KEY . '.defaults';
     const RULES_SECTION = self::OPTIONS_KEY . '.rules';
     const RULES_SECTION_PREFIX = self::RULES_SECTION . '.';
@@ -54,11 +65,13 @@ class Djebel_Plugin_Rate_Limit
         'window_seconds' => 3600,
         'subnet_max_requests_multiplier' => 8,
         'count_successes' => 1,
-        'over_limit_fake_success' => 0,
     ];
 
     const CODE_NO_ROUTE = 'app.plugin.rate_limit.no_route';
+    const CODE_NO_CALLER = 'app.plugin.rate_limit.no_caller';
+    const CODE_OVER_LIMIT = 'app.plugin.rate_limit.over_limit';
     const CODE_COUNT_FAILED = 'app.plugin.rate_limit.count_failed';
+    const CODE_UNBLOCK_FAILED = 'app.plugin.rate_limit.unblock_failed';
     const CODE_RULES_UNREADABLE = 'app.plugin.rate_limit.rules_unreadable';
 
     // Both prefixes are whole bytes (24 / 8 = 3, 64 / 8 = 8), so a subnet key keeps leading bytes
@@ -83,11 +96,244 @@ class Djebel_Plugin_Rate_Limit
     }
 
     /**
+     * Guards a request, a page or a headless one, on app.core.init: checks the caller's budget for
+     * the route the request params name, answers a caller over it, and counts an allowed request
+     * once the client has the response. A request whose params name no route is the site's to leave alone. Over the
+     * limit, ACTION_BLOCKED fires first; in a dry run the request then goes on, and is counted.
+     * @param array $ctx
+     * @return bool true when the request goes on
+     */
+    public function guardRequest($ctx = [])
+    {
+        $check_ctx = [ 'stage' => 'check', ];
+        $req_params = $this->getRequestParams($check_ctx);
+        $check_res_obj = $this->check($req_params);
+
+        if ($check_res_obj->isError()) {
+            return true;
+        }
+
+        $is_over_limit = !empty($check_res_obj->over_limit);
+
+        if ($is_over_limit) {
+            $is_dry_run = !empty($check_res_obj->rule['dry_run']);
+
+            $blocked_ctx = [
+                'req_params' => $req_params,
+                'rule' => $check_res_obj->rule,
+                'over_key' => $check_res_obj->over_key,
+                'count' => $check_res_obj->count,
+                'dry_run' => $is_dry_run,
+            ];
+
+            // Logged at the crossing only, the first request the budget turns away in its window,
+            // so a caller who keeps going does not write a line per request.
+            if ($check_res_obj->count == $check_res_obj->max_requests) {
+                $log_data = $blocked_ctx;
+                unset($log_data['req_params']['user_id']);
+
+                Dj_App_Log::info($log_data, __METHOD__);
+            }
+
+            Dj_App_Hooks::doAction(Djebel_Plugin_Rate_Limit::ACTION_BLOCKED, $blocked_ctx);
+
+            if ($is_dry_run) {
+                Dj_App_Hooks::addShutdownAction([$this, 'countRequest']);
+
+                return true;
+            }
+
+            $this->answerOverLimit($blocked_ctx);
+
+            return false;
+        }
+
+        Dj_App_Hooks::addShutdownAction([$this, 'countRequest']);
+
+        return true;
+    }
+
+    /**
+     * The params a request is checked and counted with: module and action from djebel's request
+     * segments, the visitor's IP, and no user, each of which a site changes through
+     * FILTER_REQUEST_PARAMS, such as an app that strips its own URL prefix or knows the signed-in
+     * user. A filter that leaves no module or action leaves the request unchecked.
+     * @param array $ctx stage (check or count), res_obj at the count
+     * @return array module, sub_module, action, ip, user_id
+     */
+    public function getRequestParams($ctx = [])
+    {
+        $req_obj = Dj_App_Request::getInstance();
+        $segments = $req_obj->segments();
+        $module = empty($segments[0]) ? '' : $segments[0];
+        $action = empty($segments[1]) ? '' : $segments[1];
+        $user_ip = $req_obj->getUserIP();
+
+        $req_params = [
+            'module' => $module,
+            'sub_module' => '',
+            'action' => $action,
+            'ip' => $user_ip,
+            'user_id' => '',
+        ];
+
+        $filtered_params = Dj_App_Hooks::applyFilter(Djebel_Plugin_Rate_Limit::FILTER_REQUEST_PARAMS, $req_params, $ctx);
+
+        return $filtered_params;
+    }
+
+    /**
+     * Ends a request that is over its budget: HTTP 429 with a message that carries the request's ref,
+     * as JSON in headless and as a plain page otherwise, the way djebel answers a missing page. A
+     * headless request under a rule that asks for one gets a fake success instead, so a brute-force
+     * tool cannot tell a block from a real answer; a page has no answer to fake.
+     * FILTER_OVER_LIMIT_ANSWER lets a site shape it, such as one that answers in its own format.
+     * Sends the answer and exits.
+     * @param array $params rule, req_params, over_key, count, dry_run
+     * @return void
+     */
+    public function answerOverLimit($params = [])
+    {
+        $rule = Dj_App_Util::getField('rule', $params, []);
+        $is_headless = Dj_App_Env::isHeadless();
+        $is_fake_success = $is_headless && !empty($rule['over_limit_fake_success']);
+        $res_obj = new Dj_App_Result();
+
+        if ($is_fake_success) {
+            $res_obj->status(true);
+            $http_code = 200;
+        } else {
+            $req_id = Dj_App_Util::reqId();
+            $over_limit_msg = sprintf('Too many requests. Please try again later. (ref: %s)', $req_id);
+
+            $res_obj->msg($over_limit_msg);
+            $res_obj->code(Djebel_Plugin_Rate_Limit::CODE_OVER_LIMIT);
+            $http_code = 429;
+        }
+
+        $answer = [
+            'res_obj' => $res_obj,
+            'http_code' => $http_code,
+        ];
+
+        $filtered_answer = Dj_App_Hooks::applyFilter(Djebel_Plugin_Rate_Limit::FILTER_OVER_LIMIT_ANSWER, $answer, $params);
+        $answer_res_obj = $filtered_answer['res_obj'];
+        $req_obj = Dj_App_Request::getInstance();
+
+        if ($is_headless) {
+            $json_params = [
+                'http_code' => $filtered_answer['http_code'],
+            ];
+
+            $req_obj->json($answer_res_obj, $json_params);
+        } else {
+            $response_res_obj = $req_obj->getResult();
+            $response_res_obj->status(false);
+
+            $req_obj->setResponseCode($filtered_answer['http_code']);
+            $req_obj->setContent($answer_res_obj->msg);
+            $req_obj->outputContent();
+
+            Dj_App::exit();
+        }
+    }
+
+    /**
+     * Counts a request once the client has the response, from the app/shutdown listener
+     * guardRequest() adds: the request's params again, with how the request went.
+     * @param array $ctx res_obj, the request's Result, and http_code
+     * @return Dj_App_Result as count() reports it
+     */
+    public function countRequest($ctx = [])
+    {
+        $response_res_obj = empty($ctx['res_obj']) ? new Dj_App_Result(true) : $ctx['res_obj'];
+
+        $count_ctx = [
+            'stage' => 'count',
+            'res_obj' => $response_res_obj,
+        ];
+
+        $req_params = $this->getRequestParams($count_ctx);
+        $req_params['is_success'] = $response_res_obj->isSuccess();
+        $count_res_obj = $this->count($req_params);
+
+        return $count_res_obj;
+    }
+
+    /**
+     * Gives a caller its budget back in the current window: an IP with its subnet, and a user, under
+     * one rule or every rule. Each counter is removed, so the next check finds none to count.
+     * @param array $params ip, user_id (at least one of them), rule (a rule's name; every rule when
+     *                      left out), now
+     * @return Dj_App_Result cleared, how many counters were removed; status false when one could not be
+     */
+    public function unblock($params = [])
+    {
+        $res_obj = new Dj_App_Result();
+        $res_obj->cleared = 0;
+
+        $ip = empty($params['ip']) ? '' : $params['ip'];
+        $user_id = empty($params['user_id']) ? '' : $params['user_id'];
+
+        if (empty($ip) && empty($user_id)) {
+            $res_obj->msg('Unblocking needs an IP or a user');
+            $res_obj->code(Djebel_Plugin_Rate_Limit::CODE_NO_CALLER);
+
+            return $res_obj;
+        }
+
+        $only_rule_name = empty($params['rule']) ? '' : $params['rule'];
+        $rules = $this->getRules();
+        $cleared_count = 0;
+        $is_all_cleared = true;
+
+        foreach ($rules as $rule_name => $rule) {
+            if (!empty($only_rule_name) && $rule_name != $only_rule_name) {
+                continue;
+            }
+
+            $named_rule = $rule;
+            $named_rule['name'] = $rule_name;
+
+            $key_params = $params;
+            $key_params['rule'] = $named_rule;
+            $counter_keys = $this->buildCounterKeys($key_params);
+
+            foreach ($counter_keys as $key_type => $counter_rec) {
+                $remove_params = [ 'plugin' => Djebel_Plugin_Rate_Limit::CACHE_PLUGIN, ];
+                $is_removed = Dj_App_Cache::remove($counter_rec['key'], $remove_params);
+
+                if (empty($is_removed)) {
+                    $log_data = [ 'rule' => $rule_name, 'key_type' => $key_type, ];
+
+                    Dj_App_Log::error($log_data, __METHOD__);
+                    $is_all_cleared = false;
+
+                    continue;
+                }
+
+                $cleared_count++;
+            }
+        }
+
+        $res_obj->cleared = $cleared_count;
+
+        if ($is_all_cleared) {
+            $res_obj->status(true);
+        } else {
+            $res_obj->code(Djebel_Plugin_Rate_Limit::CODE_UNBLOCK_FAILED);
+        }
+
+        return $res_obj;
+    }
+
+    /**
      * Whether a request may run: reads the caller's counters for the route's rule, and adds
      * nothing. Over is a count that has reached the budget, since the counters hold the hits
      * already made.
      * @param array $params module, sub_module, action, ip, user_id, now
-     * @return Dj_App_Result over_limit, over_key (ip, subnet, user or ''), rule (with its name)
+     * @return Dj_App_Result over_limit, over_key (ip, subnet, user or ''), rule (with its name),
+     *                       count and max_requests (the counter that went over, 0 when none did)
      */
     public function check($params = [])
     {
@@ -95,6 +341,8 @@ class Djebel_Plugin_Rate_Limit
         $res_obj->over_limit = false;
         $res_obj->over_key = '';
         $res_obj->rule = [];
+        $res_obj->count = 0;
+        $res_obj->max_requests = 0;
 
         $route = $this->buildRoute($params);
 
@@ -126,6 +374,8 @@ class Djebel_Plugin_Rate_Limit
             if ($count >= $counter_rec['max_requests']) {
                 $res_obj->over_limit = true;
                 $res_obj->over_key = $key_type;
+                $res_obj->count = $count;
+                $res_obj->max_requests = $counter_rec['max_requests'];
 
                 break;
             }
@@ -199,16 +449,17 @@ class Djebel_Plugin_Rate_Limit
     /**
      * Every rule, ready to match: the rules from DEFAULT_RULES_FILE, changed or added by the site's
      * options in the same layout, then by the rules filter, each merged over the defaults (the
-     * file's, overridden by the site's), so a rule sets only what differs. Each comes back with int max_requests, window_seconds and
-     * subnet_max_requests_multiplier, and boolean count_successes and over_limit_fake_success,
-     * however the file or a listener spelled them. A rule without a pattern or a budget limits
+     * file's, overridden by the site's, then by the defaults filter), so a rule sets only what
+     * differs. Each comes back with int max_requests, window_seconds and
+     * subnet_max_requests_multiplier, and boolean count_successes, over_limit_fake_success and
+     * dry_run, however the file or a listener spelled them. A rule without a pattern or a budget limits
      * nothing and is left out, so a listener switches a rule off with a max_requests of 0; one
      * left without a positive window or multiplier is left out too.
      * A defaults file that cannot be read, or holds nothing, is logged; FALLBACK_DEFAULTS then
      * stands in for its defaults section, and the filter's rules are all that is left.
      * @param array $ctx route
      * @return array rule name => pattern, max_requests, window_seconds,
-     *               subnet_max_requests_multiplier, count_successes, over_limit_fake_success
+     *               subnet_max_requests_multiplier, count_successes, over_limit_fake_success, dry_run
      */
     public function getRules($ctx = [])
     {
@@ -261,6 +512,7 @@ class Djebel_Plugin_Rate_Limit
             }
         }
 
+        $defaults = Dj_App_Hooks::applyFilter(Djebel_Plugin_Rate_Limit::FILTER_DEFAULTS, $defaults, $ctx);
         $rules = Dj_App_Hooks::applyFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, $rules, $ctx);
         $ready_rules = [];
 
@@ -288,8 +540,10 @@ class Djebel_Plugin_Rate_Limit
 
             $count_successes = Dj_App_Util::getField('count_successes', $merged_rule);
             $over_limit_fake_success = Dj_App_Util::getField('over_limit_fake_success', $merged_rule);
+            $dry_run = Dj_App_Util::getField('dry_run', $merged_rule);
             $is_count_successes = Dj_App_Util::isEnabled($count_successes);
             $is_over_limit_fake_success = Dj_App_Util::isEnabled($over_limit_fake_success);
+            $is_dry_run = Dj_App_Util::isEnabled($dry_run);
 
             $ready_rules[$rule_name] = [
                 'pattern' => $pattern,
@@ -298,6 +552,7 @@ class Djebel_Plugin_Rate_Limit
                 'subnet_max_requests_multiplier' => $subnet_max_requests_multiplier,
                 'count_successes' => $is_count_successes,
                 'over_limit_fake_success' => $is_over_limit_fake_success,
+                'dry_run' => $is_dry_run,
             ];
         }
 

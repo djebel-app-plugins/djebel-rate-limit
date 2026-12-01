@@ -1,12 +1,55 @@
 # djebel-rate-limit
 
-Request budgets per route for djebel apps and anything that loads djebel. Every route has a budget
-the moment it exists: smart defaults decide it from what the action does, and an app adds or
-replaces a rule through one filter only where a default does not fit. The defaults are generic,
-named after kinds of action and never after one app's routes; an app's own routes get their rules
-from that app's listener.
+Request budgets per route for any djebel site, a page site or a headless one. Every route has a
+budget the moment it exists: the plugin ships a sign-in rule and one rule for every other route,
+and a site adds or changes rules in its `app.ini`, or a plugin through the filters. The shipped
+rules are generic and never name one site's routes.
 
-## Using it
+## Guarding every request
+
+The plugin guards every request by itself, on `app.core.init` at priority 1, ahead of other
+plugins' init listeners. A plugin that changes how it works adds its filters when its own file
+loads, not from an init listener of its own, which would run too late.
+
+1. It builds the request's params: `module` and `action` from djebel's request segments, `ip` from
+   `Dj_App_Request::getUserIP()`, and no user. A site changes them through
+   `app.plugin.rate_limit.filter.request_params` (`$ctx['stage']` is `check` or `count`), such as a
+   site that strips its own URL prefix, or knows the signed-in user. Params that come back without
+   a module or an action leave the request unchecked, the way a site lets its test requests through.
+2. It checks the caller's budget. Over it, `app.plugin.rate_limit.action.blocked` fires with the
+   params, the rule, the counter that went over and `dry_run`. The first request turned away in a
+   window is logged.
+3. Over the budget, it answers and stops the request with HTTP 429 and a message that carries the
+   request's ref: as JSON with the code `app.plugin.rate_limit.over_limit` in headless, and as a
+   plain page otherwise, the way djebel answers a missing page. A headless request under a rule that
+   asks for one gets a fake success instead; a page has no answer to fake.
+   `app.plugin.rate_limit.filter.over_limit_answer` gets `res_obj` and `http_code` to shape it, such
+   as a site that answers in its own format.
+4. A request it lets through is counted once the client has the response, from an `app/shutdown`
+   listener, with how the request went: the request's Result (`Dj_App_Request::getResult()`), which
+   the site marks false for a failure its response code does not carry.
+
+```php
+Dj_App_Hooks::addFilter('app.plugin.rate_limit.filter.request_params', [ $my_obj, 'filterRateLimitParams' ]);
+
+public function filterRateLimitParams($req_params, $ctx = [])
+{
+    $new_params = $req_params;
+    $new_params['module'] = $my_module;
+    $new_params['action'] = $my_action;
+    $new_params['user_id'] = $verified_user_id;   // only a user the app has verified
+
+    return $new_params;
+}
+```
+
+## A dry run
+
+`dry_run = 1` in a site's defaults section watches every rule; in one rule's section, just that
+rule. Over the limit, the block action fires with `dry_run` set and the first request is logged,
+but the request goes on and is counted, so a rule can be watched before it is enforced.
+
+## Asking and telling directly
 
 ```php
 $rate_limit_obj = Djebel_Plugin_Rate_Limit::getInstance();
@@ -64,24 +107,24 @@ Each rule has a name and these fields:
 | `subnet_max_requests_multiplier` | a subnet (/24 for IPv4, /64 for IPv6) gets this many times `max_requests` |
 | `count_successes` | a successful request spends the budget too; off, only failures count |
 | `over_limit_fake_success` | over the limit, the caller answers with a fake success |
+| `dry_run` | over the limit, the request is reported and goes on |
 
-The flags take `1`, `true`, `yes` or `on`. A signed-in user gets `max_requests` of their own. A
+The flags take `1`, `true`, `yes` or `on`, and a flag left out is off. A signed-in user gets `max_requests` of their own. A
 rule's budget is shared by every route it covers. A rule without a `pattern` or a `max_requests`
 limits nothing and is left out.
 
-## The smart defaults
+## The shipped rules
 
 They ship in `default_rules.ini`. Every rule starts from the defaults section and sets only what
 differs:
 
 ```ini
-[plugins.djebel-plugin-rate-limit.defaults]
+[plugins.djebel-rate-limit.defaults]
 window_seconds = 3600
 subnet_max_requests_multiplier = 8
 count_successes = 1
-over_limit_fake_success = 0
 
-[plugins.djebel-plugin-rate-limit.rules.sign_in]
+[plugins.djebel-rate-limit.rules.sign_in]
 pattern = "*/auth|*/login"
 max_requests = 20
 count_successes = 0
@@ -91,10 +134,6 @@ over_limit_fake_success = 1
 | Rule | Patterns | `max_requests` | Counts |
 |---|---|---|---|
 | `sign_in` | `*/auth`, `*/login` | 20 | failures, fake success |
-| `account_secrets` | `*/reset_password*`, `*/change_password*`, `*/change_email*`, `*/verify*` | 10 | failures, fake success |
-| `lookups` | `*/check*`, `*/find*`, `*/lookup*`, `*/search*` | 120 | every request |
-| `writes` | `*/create`, `*/upsert`, `*/save*`, `*/update*`, `*/set*`, `*/add*`, `*/delete*`, `*/remove*` | 600 | every request |
-| `reads` | `*/get*`, `*/list*` | 2400 | every request |
 | `any` | `*` | 1200 | every request |
 
 When the file cannot be read, it is logged with the code `app.plugin.rate_limit.rules_unreadable`,
@@ -108,16 +147,16 @@ defaults override the shipped ones, a rule with a shipped name changes only the 
 new name adds a rule, and a `max_requests` of 0 switches one off:
 
 ```ini
-[plugins.djebel-plugin-rate-limit.defaults]
+[plugins.djebel-rate-limit.defaults]
 window_seconds = 600
 
-[plugins.djebel-plugin-rate-limit.rules.users_delete]
+[plugins.djebel-rate-limit.rules.users_delete]
 pattern = "users/delete"
 max_requests = 10
 count_successes = 0
 over_limit_fake_success = 1
 
-[plugins.djebel-plugin-rate-limit.rules.sign_in]
+[plugins.djebel-rate-limit.rules.sign_in]
 max_requests = 5
 ```
 
@@ -133,7 +172,7 @@ public function filterRateLimitRules($rules, $ctx = [])
     $new_rules = $rules;
     $new_rules['web_send'] = [ 'pattern' => 'web/send', 'max_requests' => 10, ];
     $new_rules['sign_in']['max_requests'] = 5;
-    $new_rules['reads']['max_requests'] = 0;
+    $new_rules['any']['max_requests'] = 0;
 
     return $new_rules;
 }
@@ -142,6 +181,9 @@ public function filterRateLimitRules($rules, $ctx = [])
 A new name adds a rule, an existing name changes it, and a `max_requests` of 0 switches it off. The
 defaults fill in whatever a rule leaves out, the rules a listener adds included. `$ctx['route']` is
 the route being matched.
+
+`app.plugin.rate_limit.filter.defaults` changes the defaults every rule starts from, a window for
+every rule say, without touching each rule.
 
 ## Where the counters live
 
@@ -153,10 +195,21 @@ its window ends. Another store, such as Valkey, comes in through the cache's own
 
 `Dj_App_Cache::removeAll([ 'plugin' => 'djebel-rate-limit', ])` clears every counter.
 
+## Unblocking
+
+`unblock()` gives one caller its budget back in the current window by removing its counters: an
+IP with its subnet, and a user, under one rule or every rule:
+
+```php
+$unblock_params = [ 'ip' => $ip, 'user_id' => $user_id, 'rule' => 'sign_in', ];   // ip or user_id; rule optional
+$unblock_res_obj = $rate_limit_obj->unblock($unblock_params);   // cleared: how many counters went
+```
+
 ## Requirements
 
 PHP 7.4 or later, and djebel's core: `Dj_App_Hooks`, `Dj_App_String_Util::matchesPattern()`,
-`Dj_App_Util::getField()` and `isEnabled()`, `Dj_App_Cache` with `increment()`, `Dj_App_Result`,
+`Dj_App_Util::getField()` and `isEnabled()`, `Dj_App_Cache` with `increment()` and `remove()`,
+`Dj_App_Request` with `getUserIP()` and `getResult()`, the `app/shutdown` context, `Dj_App_Result`,
 `Dj_App_Log`.
 
 ## Tests
