@@ -50,14 +50,13 @@ class Djebel_Plugin_Rate_Limit
     // else.
     const CACHE_PLUGIN = 'djebel-rate-limit';
 
-    // The smart defaults, beside this file: one defaults section every rule starts from, and one
-    // section per rule, its name after the prefix. The site's options hold the same sections,
-    // under OPTIONS_KEY.
+    // The shipped rules, beside this file: one defaults section every rule starts from, and one
+    // rules section whose keys are a rule's name, a dot and the field. The site's options hold the
+    // same two sections, under OPTIONS_KEY.
     const DEFAULT_RULES_FILE = 'default_rules.ini';
     const OPTIONS_KEY = 'plugins.djebel-rate-limit';
     const DEFAULTS_SECTION = self::OPTIONS_KEY . '.defaults';
     const RULES_SECTION = self::OPTIONS_KEY . '.rules';
-    const RULES_SECTION_PREFIX = self::RULES_SECTION . '.';
 
     // The file's defaults section, used only when the file cannot be read, so the rules an app adds
     // through the filter still limit. A test keeps the two equal.
@@ -447,8 +446,9 @@ class Djebel_Plugin_Rate_Limit
     }
 
     /**
-     * Every rule, ready to match: the rules from DEFAULT_RULES_FILE, changed or added by the site's
-     * options in the same layout, then by the rules filter, each merged over the defaults (the
+     * Every rule, ready to match: the rules from DEFAULT_RULES_FILE's rules section (its dotted
+     * keys grouped by groupRuleFields()), changed or added by the site's options in the same layout,
+     * then by the rules filter, each merged over the defaults (the
      * file's, overridden by the site's, then by the defaults filter), so a rule sets only what
      * differs. Each comes back with int max_requests, window_seconds and
      * subnet_max_requests_multiplier, and boolean count_successes, over_limit_fake_success and
@@ -479,34 +479,23 @@ class Djebel_Plugin_Rate_Limit
             $defaults = Dj_App_Util::getField(Djebel_Plugin_Rate_Limit::DEFAULTS_SECTION, $parsed_sections, []);
         }
 
-        $prefix_len = strlen(Djebel_Plugin_Rate_Limit::RULES_SECTION_PREFIX);
-        $rules = [];
-
-        foreach ($parsed_sections as $section_name => $section_data) {
-            if (strpos($section_name, Djebel_Plugin_Rate_Limit::RULES_SECTION_PREFIX) !== 0) {
-                continue;
-            }
-
-            $rule_name = substr($section_name, $prefix_len);
-            $rules[$rule_name] = $section_data;
-        }
+        $file_rule_fields = Dj_App_Util::getField(Djebel_Plugin_Rate_Limit::RULES_SECTION, $parsed_sections, []);
+        $rules = $this->groupRuleFields($file_rule_fields);
 
         // The site's options change what ships: their defaults override the file's, and a rule of
         // a shipped name changes only the fields it sets.
         $options_obj = Dj_App_Options::getInstance();
         $site_defaults = $options_obj->get(Djebel_Plugin_Rate_Limit::DEFAULTS_SECTION, []);
-        $site_rules = $options_obj->get(Djebel_Plugin_Rate_Limit::RULES_SECTION, []);
+        $site_rule_fields = $options_obj->get(Djebel_Plugin_Rate_Limit::RULES_SECTION, []);
 
         if (is_array($site_defaults)) {
             $defaults = array_merge($defaults, $site_defaults);
         }
 
-        if (is_array($site_rules)) {
-            foreach ($site_rules as $rule_name => $site_rule) {
-                if (!is_array($site_rule)) {
-                    continue;
-                }
+        if (is_array($site_rule_fields)) {
+            $site_rules = $this->groupRuleFields($site_rule_fields);
 
+            foreach ($site_rules as $rule_name => $site_rule) {
                 $shipped_rule = empty($rules[$rule_name]) ? [] : $rules[$rule_name];
                 $rules[$rule_name] = array_merge($shipped_rule, $site_rule);
             }
@@ -557,6 +546,33 @@ class Djebel_Plugin_Rate_Limit
         }
 
         return $ready_rules;
+    }
+
+    /**
+     * The rules a rules section holds, from its dotted keys: sign_in.pattern and
+     * sign_in.max_requests become one rule, sign_in, with those two fields. Both INI parsers keep
+     * such a key whole, so the rule's name is the part before the first dot. A key without a dot,
+     * or one that starts with it, names no rule and is left out.
+     * @param array $rule_fields the section, its keys as written
+     * @return array rule name => fields
+     */
+    public function groupRuleFields($rule_fields = [])
+    {
+        $rules = [];
+
+        foreach ($rule_fields as $field_key => $field_value) {
+            $dot_pos = strpos($field_key, '.');
+
+            if (empty($dot_pos)) {
+                continue;
+            }
+
+            $rule_name = substr($field_key, 0, $dot_pos);
+            $field_name = substr($field_key, $dot_pos + 1);
+            $rules[$rule_name][$field_name] = $field_value;
+        }
+
+        return $rules;
     }
 
     /**

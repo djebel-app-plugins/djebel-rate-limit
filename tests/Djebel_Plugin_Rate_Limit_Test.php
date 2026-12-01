@@ -362,6 +362,32 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
     }
 
     /**
+     * Pins a rules section's dotted keys grouping into rules by the part before the first dot, and
+     * a key without a dot, or one that starts with it, naming no rule.
+     */
+    public function testGroupRuleFieldsGroupsDottedKeysIntoRules()
+    {
+        $rate_limit_obj = Djebel_Plugin_Rate_Limit::getInstance();
+
+        $rule_fields = [
+            'sign_in.pattern' => '*/auth|*/login',
+            'sign_in.max_requests' => '20',
+            'any.pattern' => '*',
+            'loose' => 'no field',
+            '.pattern' => 'no rule',
+        ];
+
+        $rules = $rate_limit_obj->groupRuleFields($rule_fields);
+
+        $expected_rules = [
+            'sign_in' => [ 'pattern' => '*/auth|*/login', 'max_requests' => '20', ],
+            'any' => [ 'pattern' => '*', ],
+        ];
+
+        $this->assertSame($expected_rules, $rules);
+    }
+
+    /**
      * Pins a site's own rules coming from its options, in the defaults file's layout: a new rule is
      * added, a shipped rule changes only the field it sets, a max_requests of 0 switches one off,
      * and the site's defaults reach every rule. The options are put back afterwards.
@@ -372,15 +398,17 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
         $options_obj = Dj_App_Options::getInstance();
         $original_options = $options_obj->load();
 
-        // The shape djebel's parser makes of [plugins.djebel-rate-limit.*] sections.
+        // The shape djebel's parser makes of the two sections: the dotted keys stay whole.
         $site_options = [
             'plugins' => [
                 'djebel_rate_limit' => [
                     'defaults' => [ 'window_seconds' => '600', ],
                     'rules' => [
-                        'users_delete' => [ 'pattern' => 'users/delete', 'max_requests' => '10', 'count_successes' => '0', ],
-                        'sign_in' => [ 'max_requests' => '5', ],
-                        'any' => [ 'max_requests' => '0', ],
+                        'users_delete.pattern' => 'users/delete',
+                        'users_delete.max_requests' => '10',
+                        'users_delete.count_successes' => '0',
+                        'sign_in.max_requests' => '5',
+                        'any.max_requests' => '0',
                     ],
                 ],
             ],

@@ -97,7 +97,9 @@ The most specific pattern that matches wins: an exact route, then `prefix*`, the
 
 ## Rules
 
-Each rule has a name and these fields:
+Each rule has a name and these fields, written as the name, a dot and the field
+(`sign_in.max_requests = 20`), all in one rules section. A rule's name takes letters, digits and
+`_`:
 
 | Field | Meaning |
 |---|---|
@@ -124,11 +126,13 @@ window_seconds = 3600
 subnet_max_requests_multiplier = 8
 count_successes = 1
 
-[plugins.djebel-rate-limit.rules.sign_in]
-pattern = "*/auth|*/login"
-max_requests = 20
-count_successes = 0
-over_limit_fake_success = 1
+[plugins.djebel-rate-limit.rules]
+sign_in.pattern = "*/auth|*/login"
+sign_in.max_requests = 20
+sign_in.count_successes = 0
+sign_in.over_limit_fake_success = 1
+any.pattern = "*"
+any.max_requests = 1200
 ```
 
 | Rule | Patterns | `max_requests` | Counts |
@@ -142,7 +146,7 @@ filter limit.
 
 ## A site's own rules
 
-A site keeps its own rules in its `app.ini`, in the same sections as `default_rules.ini`. Its
+A site keeps its own rules in its `app.ini`, in the same two sections as `default_rules.ini`. Its
 defaults override the shipped ones, a rule with a shipped name changes only the fields it sets, a
 new name adds a rule, and a `max_requests` of 0 switches one off:
 
@@ -150,14 +154,12 @@ new name adds a rule, and a `max_requests` of 0 switches one off:
 [plugins.djebel-rate-limit.defaults]
 window_seconds = 600
 
-[plugins.djebel-rate-limit.rules.users_delete]
-pattern = "users/delete"
-max_requests = 10
-count_successes = 0
-over_limit_fake_success = 1
-
-[plugins.djebel-rate-limit.rules.sign_in]
-max_requests = 5
+[plugins.djebel-rate-limit.rules]
+users_delete.pattern = "users/delete"
+users_delete.max_requests = 10
+users_delete.count_successes = 0
+users_delete.over_limit_fake_success = 1
+sign_in.max_requests = 5
 ```
 
 Project specifics belong there, never in this plugin.
