@@ -24,15 +24,18 @@ license: gpl2
 //   $check_res_obj = $rate_limit_obj->check($req_params);   // over_limit, over_key, rule, count
 //   $count_res_obj = $rate_limit_obj->count($req_params);   // after the response, with is_success
 // $req_params: module, sub_module (optional), action, ip, user_id (optional), is_success (count).
-// A pre-defined / custom implementation wins: if the class already exists, don't redeclare.
-if (class_exists('Djebel_Plugin_Rate_Limit')) {
-    return;
-}
 
 // Priority 1, ahead of the default 20, so a request over its budget is turned away before any
 // other plugin's init listener acts on it, a sign-in form handling the POST say.
 $rate_limit_obj = Djebel_Plugin_Rate_Limit::getInstance();
 Dj_App_Hooks::addAction('app.core.init', [$rate_limit_obj, 'guardRequest'], 1);
+
+// A pre-defined / custom implementation wins: if the class already exists, don't redeclare.
+// NOTE: it sits below the wiring because PHP declares a class with no parent before this file's
+// first line runs, so this check is true on every load and would skip anything after it.
+if (class_exists('Djebel_Plugin_Rate_Limit')) {
+    return;
+}
 
 /**
  * Request budgets per route. A route is <module>[.<sub_module>]/<action>, matched with case,
