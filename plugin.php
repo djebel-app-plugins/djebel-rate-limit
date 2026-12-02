@@ -53,6 +53,9 @@ class Djebel_Plugin_Rate_Limit
     // else.
     const CACHE_PLUGIN = 'djebel-rate-limit';
 
+    // 32 hex characters are 128 bits, so two callers never share a counter at any traffic.
+    const COUNTER_KEY_LENGTH = 32;
+
     // The shipped rules, beside this file: one defaults section every rule starts from, and one
     // rules section whose keys are a rule's name, a dot and the field. The site's options hold the
     // same two sections, under OPTIONS_KEY.
@@ -767,9 +770,9 @@ class Djebel_Plugin_Rate_Limit
         if (!empty($ip)) {
             $subnet_key = $this->getSubnetKey($ip);
             $ip_name = 'ip|' . $ip . '|' . $scope;
-            $ip_key = sha1($ip_name);
+            $ip_key = Dj_App_Util::generateHash($ip_name, Djebel_Plugin_Rate_Limit::COUNTER_KEY_LENGTH);
             $subnet_name = 'net|' . $subnet_key . '|' . $scope;
-            $subnet_counter_key = sha1($subnet_name);
+            $subnet_counter_key = Dj_App_Util::generateHash($subnet_name, Djebel_Plugin_Rate_Limit::COUNTER_KEY_LENGTH);
             $subnet_max_requests = $max_requests * $rule['subnet_max_requests_multiplier'];
 
             $counter_keys['ip'] = [
@@ -789,7 +792,7 @@ class Djebel_Plugin_Rate_Limit
 
         if (!empty($user_id)) {
             $user_name = 'user|' . $user_id . '|' . $scope;
-            $user_key = sha1($user_name);
+            $user_key = Dj_App_Util::generateHash($user_name, Djebel_Plugin_Rate_Limit::COUNTER_KEY_LENGTH);
 
             $counter_keys['user'] = [
                 'key' => $user_key,
