@@ -231,15 +231,15 @@ IP with its subnet, and a user, under one rule or every rule:
 
 ```php
 $unblock_params = [ 'ip' => $ip, 'user_id' => $user_id, 'rule' => 'sign_in', ];   // ip or user_id; rule optional
-$unblock_res_obj = $rate_limit_obj->unblock($unblock_params);   // cleared: how many counters went
+$unblock_res_obj = $rate_limit_obj->unblock($unblock_params);   // cleared_count: how many counters went
 ```
 
 ## Requirements
 
 PHP 7.4 or later, and djebel's core: `Dj_App_Hooks`, `Dj_App_String_Util::matchesPattern()`,
-`Dj_App_Util::getField()` and `isEnabled()`, `Dj_App_Cache` with `increment()` and `remove()`,
-`Dj_App_Request` with `getUserIP()` and `getResult()`, the `app/shutdown` context, `Dj_App_Result`,
-`Dj_App_Log`.
+`Dj_App_Util::getField()` and `isEnabled()`, `Dj_App_Cache` with `increment()` and a `remove()`
+whose Result says in `removed` whether an entry was there, `Dj_App_Request` with `getUserIP()` and
+`getResult()`, the `app/shutdown` context, `Dj_App_Result`, `Dj_App_Log`.
 
 ## Tests
 

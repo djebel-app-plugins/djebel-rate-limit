@@ -1207,7 +1207,8 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
 
     /**
      * Pins unblock() giving an IP its budget back under every rule, and a user theirs under one, and
-     * asking for a caller.
+     * asking for a caller. cleared_count counts only the counters that were there: unblock() once
+     * counted every key it tried, so a caller never limited showed counters cleared.
      */
     public function testUnblockGivesACallerItsBudgetBack()
     {
@@ -1216,6 +1217,9 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
         $user_params = [ 'module' => 'users', 'action' => 'auth', 'user_id' => 42, 'now' => self::NOW, ];
         $ip_unblock_params = [ 'ip' => '203.0.113.50', 'now' => self::NOW, ];
         $user_unblock_params = [ 'user_id' => 42, 'rule' => 'users_auth', 'now' => self::NOW, ];
+        $network = mt_rand(1, 0xffff);
+        $never_limited_ip = sprintf('2001:db8:%x:%x::1', $network, $network);
+        $never_unblock_params = [ 'ip' => $never_limited_ip, 'now' => self::NOW, ];
         Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuth' ]);
 
         try {
@@ -1226,6 +1230,7 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
             $ip_after_obj = $rate_limit_obj->check($ip_params);
             $user_unblock_obj = $rate_limit_obj->unblock($user_unblock_params);
             $user_after_obj = $rate_limit_obj->check($user_params);
+            $never_unblock_obj = $rate_limit_obj->unblock($never_unblock_params);
             $no_caller_obj = $rate_limit_obj->unblock();
         } finally {
             $is_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuth' ]);
@@ -1235,10 +1240,12 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
         $this->assertTrue($user_count_results[1]->counted);
         $this->assertTrue($ip_over_obj->over_limit);
         $this->assertTrue($ip_unblock_obj->isSuccess());
-        $this->assertGreaterThan(0, $ip_unblock_obj->cleared);
+        $this->assertSame(2, $ip_unblock_obj->cleared_count, 'one rule counted it: its IP and subnet counters');
         $this->assertFalse($ip_after_obj->over_limit, 'the IP has its budget back');
-        $this->assertSame(1, $user_unblock_obj->cleared, 'one rule, one user counter');
+        $this->assertSame(1, $user_unblock_obj->cleared_count, 'one rule, one user counter');
         $this->assertFalse($user_after_obj->over_limit, 'the user has their budget back');
+        $this->assertTrue($never_unblock_obj->isSuccess(), 'a caller with no counters is unblocked');
+        $this->assertSame(0, $never_unblock_obj->cleared_count, 'nothing was there to clear');
         $this->assertSame(Djebel_Plugin_Rate_Limit::CODE_NO_CALLER, $no_caller_obj->code);
         $this->assertTrue($is_removed);
     }

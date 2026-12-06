@@ -313,12 +313,13 @@ class Djebel_Plugin_Rate_Limit
      * one rule or every rule. Each counter is removed, so the next check finds none to count.
      * @param array $params ip, user_id (at least one of them), rule (a rule's name; every rule when
      *                      left out), now
-     * @return Dj_App_Result cleared, how many counters were removed; status false when one could not be
+     * @return Dj_App_Result cleared_count, how many counters were removed; status false when one could
+     *                       not be
      */
     public function unblock($params = [])
     {
         $res_obj = new Dj_App_Result();
-        $res_obj->cleared = 0;
+        $res_obj->cleared_count = 0;
 
         $ip = empty($params['ip']) ? '' : $params['ip'];
         $user_id = empty($params['user_id']) ? '' : $params['user_id'];
@@ -349,10 +350,10 @@ class Djebel_Plugin_Rate_Limit
 
             foreach ($counter_keys as $key_type => $counter_rec) {
                 $remove_params = [ 'plugin' => Djebel_Plugin_Rate_Limit::CACHE_PLUGIN, ];
-                $is_removed = Dj_App_Cache::remove($counter_rec['key'], $remove_params);
+                $remove_res_obj = Dj_App_Cache::remove($counter_rec['key'], $remove_params);
 
-                if (empty($is_removed)) {
-                    $log_data = [ 'rule' => $rule_name, 'key_type' => $key_type, ];
+                if ($remove_res_obj->isError()) {
+                    $log_data = [ 'rule' => $rule_name, 'key_type' => $key_type, 'code' => $remove_res_obj->code, ];
 
                     Dj_App_Log::error($log_data, __METHOD__);
                     $is_all_cleared = false;
@@ -360,11 +361,13 @@ class Djebel_Plugin_Rate_Limit
                     continue;
                 }
 
-                $cleared_count++;
+                if ($remove_res_obj->removed) {
+                    $cleared_count++;
+                }
             }
         }
 
-        $res_obj->cleared = $cleared_count;
+        $res_obj->cleared_count = $cleared_count;
 
         if ($is_all_cleared) {
             $res_obj->status(true);
