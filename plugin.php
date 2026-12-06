@@ -47,6 +47,7 @@ class Djebel_Plugin_Rate_Limit
     const FILTER_DEFAULTS = 'app.plugin.rate_limit.filter.defaults';
     const FILTER_REQUEST_PARAMS = 'app.plugin.rate_limit.filter.request_params';
     const FILTER_OVER_LIMIT_ANSWER = 'app.plugin.rate_limit.filter.over_limit_answer';
+    const FILTER_ALLOWED_IPS = 'app.plugin.rate_limit.filter.allowed_ips';
     const ACTION_BLOCKED = 'app.plugin.rate_limit.action.blocked';
 
     // The cache dir the counters live in, so removeAll() on it clears every counter and nothing
@@ -63,6 +64,7 @@ class Djebel_Plugin_Rate_Limit
     const OPTIONS_KEY = 'plugins.djebel-rate-limit';
     const DEFAULTS_SECTION = self::OPTIONS_KEY . '.defaults';
     const RULES_SECTION = self::OPTIONS_KEY . '.rules';
+    const ALLOWED_SECTION = self::OPTIONS_KEY . '.allowed';
 
     // The file's defaults section, used only when the file cannot be read, so the rules an app adds
     // through the filter still limit. A test keeps the two equal.
@@ -109,6 +111,7 @@ class Djebel_Plugin_Rate_Limit
      * the route the request params name, answers a caller over it, and counts an allowed request
      * once the client has the response. A request whose params name no route is the site's to leave alone. Over the
      * limit, ACTION_BLOCKED fires first; in a dry run the request then goes on, and is counted.
+     * An allowed address, getAllowedIps(), is neither checked nor counted.
      * @param array $ctx
      * @return bool true when the request goes on
      */
@@ -116,6 +119,14 @@ class Djebel_Plugin_Rate_Limit
     {
         $check_ctx = [ 'stage' => 'check', ];
         $req_params = $this->getRequestParams($check_ctx);
+        $user_ip = empty($req_params['ip']) ? '' : $req_params['ip'];
+        $allowed_ips = $this->getAllowedIps();
+        $is_allowed_ip = $this->isIpListed($user_ip, $allowed_ips);
+
+        if ($is_allowed_ip) {
+            return true;
+        }
+
         $check_res_obj = $this->check($req_params);
 
         if ($check_res_obj->isError()) {
@@ -463,6 +474,10 @@ class Djebel_Plugin_Rate_Limit
         $key_params['rule'] = $rule;
 
         $counter_keys = $this->buildCounterKeys($key_params);
+
+        if (empty($counter_keys)) {
+            return $res_obj;
+        }
 
         foreach ($counter_keys as $key_type => $counter_rec) {
             $inc_params = [
@@ -834,5 +849,101 @@ class Djebel_Plugin_Rate_Limit
         $subnet_key = bin2hex($prefix);
 
         return $subnet_key;
+    }
+
+    /**
+     * The addresses never limited, such as a site's own servers: ips in the site's
+     * ALLOWED_SECTION, addresses and CIDR ranges split on commas or spaces, then
+     * FILTER_ALLOWED_IPS, where a plugin adds its own, each entry a string or an array. They come
+     * back split, trimmed and without repeats or empty entries.
+     * @return array
+     */
+    public function getAllowedIps()
+    {
+        $options_obj = Dj_App_Options::getInstance();
+        $site_allowed = $options_obj->get(Djebel_Plugin_Rate_Limit::ALLOWED_SECTION, []);
+        $site_ips = empty($site_allowed['ips']) ? '' : $site_allowed['ips'];
+        $ip_entries = [ $site_ips, ];
+        $filtered_entries = Dj_App_Hooks::applyFilter(Djebel_Plugin_Rate_Limit::FILTER_ALLOWED_IPS, $ip_entries);
+        $allowed_ips = Dj_App_String_Util::splitOnSeparators($filtered_entries);
+
+        return $allowed_ips;
+    }
+
+    /**
+     * Whether an address is one of the entries: the address itself, or inside a CIDR range of its
+     * own family, IPv4 or IPv6. An entry that does not parse, or a mask outside its family's bits,
+     * matches nothing, so a mistyped entry leaves its address limited.
+     * @param string $ip
+     * @param array $entries addresses and CIDR ranges, as getAllowedIps() returns them
+     * @return bool
+     */
+    public function isIpListed($ip, $entries = [])
+    {
+        if (empty($ip) || empty($entries)) {
+            return false;
+        }
+
+        $valid_ip = filter_var($ip, FILTER_VALIDATE_IP);
+
+        if (empty($valid_ip)) {
+            return false;
+        }
+
+        $packed_ip = inet_pton($ip);
+        $family_bits = strlen($packed_ip) * 8;
+
+        foreach ($entries as $entry) {
+            $slash_pos = strpos($entry, '/');
+
+            if ($slash_pos === false) {
+                $network = $entry;
+                $mask_bits = $family_bits;
+            } else {
+                $network = substr($entry, 0, $slash_pos);
+                $mask_digits = substr($entry, $slash_pos + 1);
+
+                if (!ctype_digit($mask_digits)) {
+                    continue;
+                }
+
+                $mask_bits = (int) $mask_digits;
+            }
+
+            $valid_network = filter_var($network, FILTER_VALIDATE_IP);
+
+            if (empty($valid_network) || $mask_bits > $family_bits) {
+                continue;
+            }
+
+            $packed_network = inet_pton($network);
+
+            if (strlen($packed_network) != strlen($packed_ip)) {
+                continue;
+            }
+
+            // Whole bytes first, then the bits left over in the next byte. strncmp() compares the
+            // packed bytes as bytes, where == could read two digit-like strings as numbers.
+            $whole_bytes = intdiv($mask_bits, 8);
+            $left_bits = $mask_bits % 8;
+
+            if (strncmp($packed_ip, $packed_network, $whole_bytes) != 0) {
+                continue;
+            }
+
+            if ($left_bits == 0) {
+                return true;
+            }
+
+            $byte_mask = (0xFF << (8 - $left_bits)) & 0xFF;
+            $ip_byte = ord($packed_ip[$whole_bytes]);
+            $network_byte = ord($packed_network[$whole_bytes]);
+
+            if (($ip_byte & $byte_mask) == ($network_byte & $byte_mask)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

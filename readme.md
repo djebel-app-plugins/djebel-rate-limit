@@ -208,6 +208,21 @@ its window ends. Another store, such as Valkey, comes in through the cache's own
 
 `Dj_App_Cache::removeAll([ 'plugin' => 'djebel-rate-limit', ])` clears every counter.
 
+## Addresses never limited
+
+An allowed address, such as a site's own server, is never checked or counted. The plugin limits;
+it never blocks an address outright, which is the web server's or the firewall's job. Addresses and
+CIDR ranges, IPv4 or IPv6, separated by commas or spaces:
+
+```ini
+[plugins.djebel-rate-limit.allowed]
+ips = "203.0.113.7, 198.51.100.0/24"
+```
+
+A plugin adds its own through `app.plugin.rate_limit.filter.allowed_ips`, which gets a list whose
+entries are each a string or an array; a listener appends, so the site's entries stay. An entry
+that does not parse matches nothing, so a mistyped one leaves its address limited.
+
 ## Unblocking
 
 `unblock()` gives one caller its budget back in the current window by removing its counters: an

@@ -692,6 +692,21 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
     }
 
     /**
+     * Pins a request with no address and no user reported as not counted, since it has no counter
+     * to spend, such as a script run on a command line.
+     */
+    public function testCountReportsNothingCountedWithoutAnAddressOrUser()
+    {
+        $rate_limit_obj = Djebel_Plugin_Rate_Limit::getInstance();
+        $anonymous_params = [ 'module' => 'users', 'action' => 'auth', 'now' => self::NOW, 'is_success' => false, ];
+
+        $count_res_obj = $rate_limit_obj->count($anonymous_params);
+
+        $this->assertTrue($count_res_obj->isSuccess());
+        $this->assertFalse($count_res_obj->counted);
+    }
+
+    /**
      * Pins a counted request landing in the cache under the key buildCounterKeys() names, one hit
      * per request, and the subnet's budget being the rule's multiplier times the IP's.
      */
@@ -832,7 +847,7 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
 
         $this->assertSame('app_exit_intercepted', $answer['exit_msg']);
         $this->assertFalse($answer['decoded']['status']);
-        $this->assertEmpty($answer['decoded']['code'], 'the answer names no limit');
+        $this->assertArrayNotHasKey('code', $answer['decoded'], 'the answer names no limit');
         $this->assertStringContainsString('(ref: ', $answer['decoded']['msg']);
         $this->assertStringNotContainsString('Too many', $answer['decoded']['msg']);
         $this->assertSame(503, $answer['answered']['http_code']);
@@ -932,15 +947,19 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
      * put back afterwards.
      * @param string $rules_listener the name of the rules listener on this class
      * @param string $headless_word '1' for a headless request, '0' for a page
-     * @return array exit_msg, body, decoded (the body as JSON), response_code, is_count_added
+     * @param string $allowed_ips_listener the name of an allowed-ips listener on this class, '' for none
+     * @return array exit_msg, body, decoded (the body as JSON), response_code, is_count_added,
+     *               is_let_through (what the guard returned when it did not exit)
      */
-    public function guardOverTheBudget($rules_listener, $headless_word)
+    public function guardOverTheBudget($rules_listener, $headless_word, $allowed_ips_listener = '')
     {
         $rate_limit_obj = Djebel_Plugin_Rate_Limit::getInstance();
         $req_obj = Dj_App_Request::getInstance();
         $response_res_obj = $req_obj->getResult();
         $auth_params = [ 'module' => 'users', 'action' => 'auth', 'ip' => '203.0.113.50', 'now' => self::NOW, ];
         $exit_msg = '';
+        $is_let_through = false;
+        $is_allowed_ips_removed = true;
 
         self::$answer_log = [];
 
@@ -948,12 +967,17 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
         Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_REQUEST_PARAMS, [ $this, 'filterRequestParamsAuth' ]);
         Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_OVER_LIMIT_ANSWER, [ $this, 'recordOverLimitAnswer' ], 100);
         Dj_App_Hooks::addAction('app.exit', [ $this, 'interceptAppExit' ]);
+
+        if (!empty($allowed_ips_listener)) {
+            Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_ALLOWED_IPS, [ $this, $allowed_ips_listener ]);
+        }
+
         $previous_headless_word = $this->switchHeadless($headless_word);
         ob_start();
 
         try {
             $count_results = $this->countTwoFailures($auth_params);
-            $rate_limit_obj->guardRequest();
+            $is_let_through = $rate_limit_obj->guardRequest();
         } catch (Dj_App_Exception $e) {
             $exit_msg = $e->getMessage();
         } finally {
@@ -971,6 +995,10 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
             $is_answer_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_OVER_LIMIT_ANSWER, [ $this, 'recordOverLimitAnswer' ], 100);
             $is_params_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_REQUEST_PARAMS, [ $this, 'filterRequestParamsAuth' ]);
             $is_rules_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, $rules_listener ]);
+
+            if (!empty($allowed_ips_listener)) {
+                $is_allowed_ips_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_ALLOWED_IPS, [ $this, $allowed_ips_listener ]);
+            }
         }
 
         $this->assertTrue($count_results[1]->counted, 'the caller reached its budget');
@@ -978,6 +1006,7 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
         $this->assertTrue($is_answer_removed);
         $this->assertTrue($is_params_removed);
         $this->assertTrue($is_rules_removed);
+        $this->assertTrue($is_allowed_ips_removed);
 
         $decoded = Dj_App_String_Util::jsonDecode($body);
         $answered = empty(self::$answer_log) ? [] : self::$answer_log[0];
@@ -991,9 +1020,120 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
             'response_code' => $response_code,
             'page_retry_after' => $page_retry_after,
             'is_count_added' => $is_count_added,
+            'is_let_through' => $is_let_through,
         ];
 
         return $answer;
+    }
+
+    /**
+     * The listener that allows the guard tests' caller, 203.0.113.50, by its /24, the way a site
+     * allows its own servers' range.
+     * @param array $ip_entries
+     * @param array $ctx
+     * @return array
+     */
+    public function filterAllowedIpsAuthCaller($ip_entries, $ctx = [])
+    {
+        $new_entries = $ip_entries;
+        $new_entries[] = '203.0.113.0/24';
+
+        return $new_entries;
+    }
+
+    /**
+     * The listener that adds two addresses as a list, one of them already in the site's options.
+     * @param array $ip_entries
+     * @param array $ctx
+     * @return array
+     */
+    public function filterAllowedIpsAddList($ip_entries, $ctx = [])
+    {
+        $new_entries = $ip_entries;
+        $new_entries[] = [ '198.51.100.1', '192.0.2.7', ];
+
+        return $new_entries;
+    }
+
+    /**
+     * Pins an allowed address let through over its budget, and neither checked nor counted.
+     */
+    public function testGuardRequestLetsAnAllowedAddressThroughUncounted()
+    {
+        $answer = $this->guardOverTheBudget('filterRulesAddExactAuthErrors', '1', 'filterAllowedIpsAuthCaller');
+
+        $this->assertEmpty($answer['exit_msg'], 'the request is not answered');
+        $this->assertTrue($answer['is_let_through']);
+        $this->assertFalse($answer['is_count_added'], 'an allowed address is not counted');
+    }
+
+    /**
+     * Pins the allowed addresses read from the site's options and then the filter, which keeps
+     * the site's entries: split on commas and spaces, trimmed and without repeats. The options are
+     * put back afterwards.
+     */
+    public function testGetAllowedIpsTakesTheSitesListAndTheFilter()
+    {
+        $rate_limit_obj = Djebel_Plugin_Rate_Limit::getInstance();
+        $options_obj = Dj_App_Options::getInstance();
+        $original_options = $options_obj->load();
+
+        $site_options = [
+            'plugins' => [
+                'djebel_rate_limit' => [
+                    'allowed' => [ 'ips' => ' 10.0.0.0/8, 192.0.2.7 ,,10.0.0.0/8', ],
+                ],
+            ],
+        ];
+
+        Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_ALLOWED_IPS, [ $this, 'filterAllowedIpsAddList' ]);
+
+        try {
+            $options_obj->setData($site_options);
+            $allowed_ips = $rate_limit_obj->getAllowedIps();
+        } finally {
+            $options_obj->setData($original_options);
+            $is_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_ALLOWED_IPS, [ $this, 'filterAllowedIpsAddList' ]);
+        }
+
+        $this->assertTrue($is_removed);
+        $this->assertSame([ '10.0.0.0/8', '192.0.2.7', '198.51.100.1', ], $allowed_ips);
+    }
+
+    /**
+     * Pins the matching: a bare address only itself, a range its whole network in either family,
+     * a range of the other family never, a mask that is not whole bytes to the bit, and a malformed
+     * entry or address nothing.
+     */
+    public function testIsIpListedMatchesAddressesAndRanges()
+    {
+        $rate_limit_obj = Djebel_Plugin_Rate_Limit::getInstance();
+        $entries = [ '192.0.2.7', '10.0.0.0/8', '2001:db8:abcd::/48', '198.51.100.0/25', 'not-an-ip', '203.0.113.0/x', '203.0.113.0/33', ];
+
+        $expected_matches = [
+            '192.0.2.7' => true,
+            '192.0.2.8' => false,
+            '10.200.3.4' => true,
+            '11.0.0.1' => false,
+            '2001:db8:abcd:12::1' => true,
+            '2001:db8:abce::1' => false,
+            '::ffff:10.0.0.1' => false,
+            '198.51.100.127' => true,
+            '198.51.100.128' => false,
+            '203.0.113.9' => false,
+            'not-an-ip' => false,
+            '' => false,
+        ];
+
+        foreach ($expected_matches as $ip => $expected_match) {
+            $is_listed = $rate_limit_obj->isIpListed($ip, $entries);
+
+            $this->assertSame($expected_match, $is_listed, $ip);
+        }
+
+        $no_entries_match = $rate_limit_obj->isIpListed('192.0.2.7');
+
+        $this->assertFalse($no_entries_match, 'an empty list matches nothing');
     }
 
     /**
