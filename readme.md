@@ -150,7 +150,8 @@ any.max_requests = 1200
 
 When the file cannot be read, it is logged with the code `app.plugin.rate_limit.rules_unreadable`,
 the same defaults are used from the plugin's code, and only the rules an app adds through the
-filter limit.
+filter limit. `getRules([ 'rules_file' => $file, ])` reads another file in the same layout in its
+place.
 
 ## A site's own rules
 

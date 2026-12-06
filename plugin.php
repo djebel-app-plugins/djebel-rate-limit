@@ -514,18 +514,25 @@ class Djebel_Plugin_Rate_Limit
      * left without a positive window or multiplier is left out too.
      * A defaults file that cannot be read, or holds nothing, is logged; FALLBACK_DEFAULTS then
      * stands in for its defaults section, and the filter's rules are all that is left.
-     * @param array $ctx route
+     * @param array $ctx route; rules_file, a file in DEFAULT_RULES_FILE's layout read in its place
      * @return array rule name => pattern, max_requests, window_seconds,
      *               subnet_max_requests_multiplier, count_successes, over_limit_fake_success,
      *               over_limit_reveal, over_limit_http_code, dry_run
      */
     public function getRules($ctx = [])
     {
-        $rules_file = __DIR__ . '/' . Djebel_Plugin_Rate_Limit::DEFAULT_RULES_FILE;
+        $shipped_rules_file = __DIR__ . '/' . Djebel_Plugin_Rate_Limit::DEFAULT_RULES_FILE;
+        $rules_file = Dj_App_Util::getField('rules_file', $ctx, $shipped_rules_file);
 
+        // Checked first because parse_ini_file() also raises a PHP warning for a missing file, on
+        // every request, beside this method's own log line.
         // RAW hands every value back as written, so a pattern's '|' and '*' are never read as
         // INI operators.
-        $parsed_sections = parse_ini_file($rules_file, true, INI_SCANNER_RAW);
+        if (is_readable($rules_file)) {
+            $parsed_sections = parse_ini_file($rules_file, true, INI_SCANNER_RAW);
+        } else {
+            $parsed_sections = [];
+        }
 
         if (empty($parsed_sections)) {
             $log_data = [ 'code' => Djebel_Plugin_Rate_Limit::CODE_RULES_UNREADABLE, 'file' => $rules_file, ];

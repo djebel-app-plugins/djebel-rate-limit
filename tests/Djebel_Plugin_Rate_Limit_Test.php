@@ -15,6 +15,9 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
     const DEFAULT_WINDOW_SECONDS = 3600;
     const DEFAULT_SUBNET_MAX_REQUESTS_MULTIPLIER = 8;
 
+    // A plugin ships no test bootstrap, so its tests name their own data dir.
+    const TEST_DATA_DIR = __DIR__ . '/data';
+
     protected function tearDown(): void
     {
         $cache_params = [ 'plugin' => Djebel_Plugin_Rate_Limit::CACHE_PLUGIN, ];
@@ -400,6 +403,40 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
 
         $this->assertNotEmpty($parsed_sections, 'the shipped defaults file parses');
         $this->assertEquals($parsed_sections[Djebel_Plugin_Rate_Limit::DEFAULTS_SECTION], Djebel_Plugin_Rate_Limit::FALLBACK_DEFAULTS);
+    }
+
+    /**
+     * Pins a rules file that is missing, or read and holding nothing, leaving only the filter's
+     * rules, each still limiting with FALLBACK_DEFAULTS filling in what it leaves out, and none of
+     * the shipped rules.
+     */
+    public function testGetRulesWithAnUnusableFileKeepsTheFiltersRulesOnTheFallbackDefaults()
+    {
+        $rate_limit_obj = Djebel_Plugin_Rate_Limit::getInstance();
+        $rules_files = [ self::TEST_DATA_DIR . '/no_such_rules.ini', self::TEST_DATA_DIR . '/empty_rules.ini', ];
+        $rules_by_file = [];
+
+        Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuthErrors' ]);
+
+        try {
+            foreach ($rules_files as $rules_file) {
+                $rules_ctx = [ 'rules_file' => $rules_file, ];
+                $rules_by_file[$rules_file] = $rate_limit_obj->getRules($rules_ctx);
+            }
+        } finally {
+            $is_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuthErrors' ]);
+        }
+
+        $this->assertTrue($is_removed);
+        $this->assertFileDoesNotExist($rules_files[0]);
+        $this->assertFileExists($rules_files[1]);
+
+        foreach ($rules_by_file as $rules_file => $rules) {
+            $this->assertSame([ 'users_auth', ], array_keys($rules), $rules_file);
+            $this->assertSame(2, $rules['users_auth']['max_requests']);
+            $this->assertSame(Djebel_Plugin_Rate_Limit::FALLBACK_DEFAULTS['window_seconds'], $rules['users_auth']['window_seconds']);
+            $this->assertSame(Djebel_Plugin_Rate_Limit::FALLBACK_DEFAULTS['subnet_max_requests_multiplier'], $rules['users_auth']['subnet_max_requests_multiplier']);
+        }
     }
 
     /**
