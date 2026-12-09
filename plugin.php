@@ -655,15 +655,17 @@ class Djebel_Plugin_Rate_Limit
 
     /**
      * The rule a route falls under: the most specific pattern that matches, the first listed
-     * between two of one kind.
-     * @param string $route as buildRoute() makes it
+     * between two of one kind. The route is compared in normalizeName()'s form, so Users/reset_password
+     * and users/resetPassword fall under the same rule.
+     * @param string $route <module>[.<sub_module>]/<action>, in any case or spelling
      * @return array the rule with its 'name' added, or [] when none matches
      */
     public function findRule($route)
     {
         $found_rule = [];
         $found_tier = 0;
-        $rules_ctx = [ 'route' => $route, ];
+        $route_norm = $this->normalizeName($route);
+        $rules_ctx = [ 'route' => $route_norm, ];
         $rules = $this->getRules($rules_ctx);
 
         foreach ($rules as $rule_name => $rule) {
@@ -671,7 +673,7 @@ class Djebel_Plugin_Rate_Limit
 
             foreach ($alternatives as $alternative) {
                 $alternative_norm = $this->normalizeName($alternative);
-                $is_match = Dj_App_String_Util::matchesPattern($route, $alternative_norm);
+                $is_match = Dj_App_String_Util::matchesPattern($route_norm, $alternative_norm);
 
                 if (empty($is_match)) {
                     continue;

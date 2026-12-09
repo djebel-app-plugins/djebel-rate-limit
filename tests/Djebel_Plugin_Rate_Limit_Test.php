@@ -302,6 +302,21 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
     }
 
     /**
+     * Pins a route handed in another case or spelling falling under the same rule, so a caller
+     * hands findRule() a route as it has it and never normalizes it first.
+     */
+    public function testFindRuleTakesARouteInAnySpelling()
+    {
+        $rate_limit_obj = Djebel_Plugin_Rate_Limit::getInstance();
+
+        $upper_rule_rec = $rate_limit_obj->findRule('Users/Auth');
+        $this->assertSame('sign_in', $upper_rule_rec['name']);
+
+        $dash_rule_rec = $rate_limit_obj->findRule('account/log-in');
+        $this->assertSame('sign_in', $dash_rule_rec['name']);
+    }
+
+    /**
      * Pins a sub-module named like a write keeping its action's rule: the one slash sits before the
      * action, so users.addaddresses/list falls under a rule for lists, not one for adds.
      */
