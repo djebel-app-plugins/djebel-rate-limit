@@ -908,6 +908,64 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
     }
 
     /**
+     * Pins one log line for a caller who keeps going, and is_first telling a listener which refusal
+     * it was, also when a burst took the count past the budget before anything was turned away. After
+     * an unblock, going over again is a first time again.
+     */
+    public function testGuardRequestLogsOnlyTheFirstRequestTurnedAway()
+    {
+        $rate_limit_obj = Djebel_Plugin_Rate_Limit::getInstance();
+        $fail_params = [ 'module' => 'users', 'action' => 'auth', 'ip' => '203.0.113.50', 'now' => self::NOW, 'is_success' => false, ];
+        $unblock_params = [ 'ip' => '203.0.113.50', 'now' => self::NOW, ];
+        $test_log_file = tempnam(sys_get_temp_dir(), 'rate_limit_test_');
+        $original_log_file = Dj_App_Log::file();
+        self::$blocked_log = [];
+        Dj_App_Hooks::addAction(Djebel_Plugin_Rate_Limit::ACTION_BLOCKED, [ $this, 'recordBlocked' ]);
+        Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuthErrors' ]);
+
+        try {
+            $used_log_file = Dj_App_Log::file($test_log_file);
+
+            // One more than the budget at the first refusal, and guardOverTheBudget() counts two before each.
+            $count_res_obj = $rate_limit_obj->count($fail_params);
+            $refusals = [];
+
+            for ($i = 0; $i < 3; $i++) {
+                $refusals[] = $this->guardOverTheBudget('filterRulesAddExactAuthErrors', '1');
+            }
+
+            $first_lines = file($test_log_file);
+
+            // guardOverTheBudget() took the rule's listener away, and unblock() goes by the rules.
+            Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuthErrors' ]);
+            $unblock_res_obj = $rate_limit_obj->unblock($unblock_params);
+            $refusals[] = $this->guardOverTheBudget('filterRulesAddExactAuthErrors', '1');
+            $all_lines = file($test_log_file);
+        } finally {
+            $restored_log_file = Dj_App_Log::file($original_log_file);
+            $is_blocked_removed = Dj_App_Hooks::removeAction(Djebel_Plugin_Rate_Limit::ACTION_BLOCKED, [ $this, 'recordBlocked' ]);
+            $is_log_removed = unlink($test_log_file);
+        }
+
+        $exit_msgs = array_column($refusals, 'exit_msg');
+        $counts = array_column(self::$blocked_log, 'count');
+        $first_flags = array_column(self::$blocked_log, 'is_first');
+
+        $this->assertSame($test_log_file, $used_log_file);
+        $this->assertTrue($count_res_obj->counted);
+        $this->assertSame(array_fill(0, 4, 'app_exit_intercepted'), $exit_msgs, 'each one is turned away');
+        $this->assertSame([ 3, 5, 7, 2, ], $counts);
+        $this->assertSame([ true, false, false, true, ], $first_flags);
+        $this->assertCount(1, $first_lines, 'three were turned away, and one is logged');
+        $this->assertStringContainsString('guardRequest', $first_lines[0]);
+        $this->assertTrue($unblock_res_obj->isSuccess());
+        $this->assertCount(2, $all_lines, 'the first one after the unblock is logged too');
+        $this->assertSame($original_log_file, $restored_log_file);
+        $this->assertTrue($is_blocked_removed);
+        $this->assertTrue($is_log_removed);
+    }
+
+    /**
      * Pins a rule that asks for it telling the caller about the limit: the plugin's code, a
      * message naming it with the request's ref, and Retry-After.
      */

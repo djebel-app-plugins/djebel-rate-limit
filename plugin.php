@@ -57,6 +57,9 @@ class Djebel_Plugin_Rate_Limit
     // 32 hex characters are 128 bits, so two callers never share a counter at any traffic.
     const COUNTER_KEY_LENGTH = 32;
 
+    // Added to a counter's key, for the mark that its budget has turned a request away.
+    const MARK_KEY_SUFFIX = '_over';
+
     // The shipped rules, beside this file: one defaults section every rule starts from, and one
     // rules section whose keys are a rule's name, a dot and the field. The site's options hold the
     // same two sections, under OPTIONS_KEY.
@@ -138,6 +141,11 @@ class Djebel_Plugin_Rate_Limit
         if ($is_over_limit) {
             $is_dry_run = !empty($check_res_obj->rule['dry_run']);
 
+            $mark_params = $req_params;
+            $mark_params['rule'] = $check_res_obj->rule;
+            $mark_params['over_key'] = $check_res_obj->over_key;
+            $is_first = $this->markFirstOverLimit($mark_params);
+
             $blocked_ctx = [
                 'req_params' => $req_params,
                 'rule' => $check_res_obj->rule,
@@ -145,12 +153,13 @@ class Djebel_Plugin_Rate_Limit
                 'count' => $check_res_obj->count,
                 'retry_after' => $check_res_obj->retry_after,
                 'dry_run' => $is_dry_run,
+                'is_first' => $is_first,
             ];
 
-            // Logged at the crossing only, the first request the budget turns away in its window,
-            // so a caller who keeps going does not write a line per request. The request id is the
-            // one the answer shows, so a caller's report leads to this line.
-            if ($check_res_obj->count == $check_res_obj->max_requests) {
+            // Only the first request the budget turns away in its window is logged, so a caller who
+            // keeps going does not write a line per request and fill the disk. The request id is
+            // the one the answer shows, so a caller's report leads to this line.
+            if ($is_first) {
                 $log_data = $blocked_ctx;
                 $log_data['req_id'] = Dj_App_Util::reqId();
                 unset($log_data['req_params']['user_id']);
@@ -363,6 +372,17 @@ class Djebel_Plugin_Rate_Limit
 
                 if ($remove_res_obj->removed) {
                     $cleared_count++;
+                }
+
+                // The mark goes too, or going over again in this window would not be logged. It
+                // limits nobody by itself, so one that stays is no failed unblock.
+                $mark_key = $counter_rec['key'] . Djebel_Plugin_Rate_Limit::MARK_KEY_SUFFIX;
+                $mark_res_obj = Dj_App_Cache::remove($mark_key, $remove_params);
+
+                if ($mark_res_obj->isError()) {
+                    $log_data = [ 'rule' => $rule_name, 'key_type' => $key_type, 'code' => $mark_res_obj->code, ];
+
+                    Dj_App_Log::warn($log_data, __METHOD__);
                 }
             }
         }
@@ -829,6 +849,35 @@ class Djebel_Plugin_Rate_Limit
         }
 
         return $counter_keys;
+    }
+
+    /**
+     * Whether a request is the first one a budget turns away in its window. The counter can't say: it
+     * stays where it is while requests are turned away, and a burst can take it past the budget in one
+     * go. So the first one leaves a mark beside the counter, for as long as the counter lives.
+     * @param array $params rule (as findRule() returns it), over_key, ip, user_id, now
+     * @return bool
+     */
+    public function markFirstOverLimit($params = [])
+    {
+        $counter_keys = $this->buildCounterKeys($params);
+        $counter_rec = $counter_keys[$params['over_key']];
+        $mark_key = $counter_rec['key'] . Djebel_Plugin_Rate_Limit::MARK_KEY_SUFFIX;
+        $cache_params = [ 'plugin' => Djebel_Plugin_Rate_Limit::CACHE_PLUGIN, ];
+        $mark = Dj_App_Cache::get($mark_key, $cache_params);
+
+        // Read before it is written, so a caller who keeps going costs no write.
+        if (!empty($mark)) {
+            return false;
+        }
+
+        $cache_params['ttl'] = $counter_rec['ttl'];
+        $mark_res_obj = Dj_App_Cache::increment($mark_key, $cache_params);
+
+        // A mark that can't be kept makes each request a first one: a line too many beats none.
+        $is_first = $mark_res_obj->isError() || $mark_res_obj->count == 1;
+
+        return $is_first;
     }
 
     /**

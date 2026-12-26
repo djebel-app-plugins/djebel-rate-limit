@@ -17,11 +17,12 @@ loads, not from an init listener of its own, which would run too late.
    site that strips its own URL prefix, or knows the signed-in user. Params that come back without
    a module or an action leave the request unchecked, the way a site lets its test requests through.
 2. It checks the caller's budget. Over it, `app.plugin.rate_limit.action.blocked` fires with the
-   params, the rule, the counter that went over and `dry_run`. The first request turned away in a
-   window is logged.
+   params, the rule, the counter that went over, `dry_run` and `is_first`. Only the first request a
+   counter turns away in a window is logged, so a flood writes one line and not one per request. It is
+   the one with `is_first` set, for a listener that sends an alert.
 3. Over the budget, it answers and stops the request with as little as it can: the rule's
    `over_limit_http_code`, 503 by default, no code, no `Retry-After`, and "Request failed. Please
-   try again later." with the request's ref, the same ref the log line has. A caller that knew it
+   try again later." with the request's ref, which for the first one is in the log. A caller that knew it
    was limited, or when the window ends, could pace itself just under the budget. A rule with
    `over_limit_reveal` gets the code `app.plugin.rate_limit.over_limit`, "Too many requests" and
    `Retry-After` with the seconds left in the window, for a site whose callers should know. The
