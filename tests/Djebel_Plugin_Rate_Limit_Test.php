@@ -180,6 +180,134 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
     }
 
     /**
+     * The listener for the tests that count first: the exact users/auth rule with a budget of two,
+     * whose requests take their place before they run.
+     * @param array $rules
+     * @param array $ctx
+     * @return array
+     */
+    public function filterRulesAddExactAuthCountFirst($rules, $ctx = [])
+    {
+        $new_rules = $rules;
+        $new_rules['users_auth'] = [ 'pattern' => 'users/auth', 'max_requests' => 2, 'count_successes' => 0, 'count_first' => 1, ];
+
+        return $new_rules;
+    }
+
+    /**
+     * The listener for a dry run on the rule that counts first.
+     * @param array $rules
+     * @param array $ctx
+     * @return array
+     */
+    public function filterRulesAddExactAuthCountFirstDryRun($rules, $ctx = [])
+    {
+        $new_rules = $this->filterRulesAddExactAuthCountFirst($rules);
+        $new_rules['users_auth']['dry_run'] = 1;
+
+        return $new_rules;
+    }
+
+    /**
+     * The listener for the rule that counts first and refuses what it can't count, with every other
+     * answer to a caller over the limit switched on.
+     * @param array $rules
+     * @param array $ctx
+     * @return array
+     */
+    public function filterRulesAddExactAuthRefuseUncounted($rules, $ctx = [])
+    {
+        $new_rules = $this->filterRulesAddExactAuthCountFirst($rules);
+        $new_rules['users_auth']['refuse_uncounted'] = 1;
+        $new_rules['users_auth']['over_limit_fake_success'] = 1;
+        $new_rules['users_auth']['over_limit_reveal'] = 1;
+        $new_rules['users_auth']['over_limit_http_code'] = 429;
+
+        return $new_rules;
+    }
+
+    /**
+     * The listener that keeps the counters in files, where a test can make them unwritable.
+     * @return string
+     */
+    public function filterBackendToFile()
+    {
+        return Dj_App_Cache::BACKEND_FILE;
+    }
+
+    /**
+     * The listener that makes the counters unwritable: a dir below a file can't be made.
+     * @return string
+     */
+    public function filterCacheDirBelowAFile()
+    {
+        $blocked_dir = __FILE__ . '/no_dir';
+
+        return $blocked_dir;
+    }
+
+    /**
+     * The listener that lets a failure cost nothing, the way a site does for a fault of its own.
+     * @return bool
+     */
+    public function filterIsCountedToNo()
+    {
+        return false;
+    }
+
+    /**
+     * The listener that forgets to return anything.
+     */
+    public function filterIsCountedForgetsItsReturn($is_counted, $ctx = [])
+    {
+        self::$is_counted_log[] = [ 'is_counted' => $is_counted, 'ctx' => $ctx, ];
+    }
+
+    public static $is_counted_log = [];
+
+    public static $place_log = [];
+
+    public function recordPlaceTaken($ctx = [])
+    {
+        self::$place_log[] = [ 'event' => 'taken', 'ctx' => $ctx, ];
+    }
+
+    public function recordPlaceReturned($ctx = [])
+    {
+        self::$place_log[] = [ 'event' => 'returned', 'ctx' => $ctx, ];
+    }
+
+    public static $uncounted_log = [];
+
+    public function recordUncounted($ctx = [])
+    {
+        self::$uncounted_log[] = $ctx;
+    }
+
+    /**
+     * What a caller's counters hold under the rule the route falls under.
+     * @param array $params module, action, ip, user_id, now
+     * @return array key type => count, 0 for a counter that is not there
+     */
+    public function readCounts($params)
+    {
+        $rate_limit_obj = Djebel_Plugin_Rate_Limit::getInstance();
+        $route = $rate_limit_obj->buildRoute($params);
+        $key_params = $params;
+        $key_params['rule'] = $rate_limit_obj->findRule($route);
+        $counter_keys = $rate_limit_obj->buildCounterKeys($key_params);
+        $cache_params = [ 'plugin' => Djebel_Plugin_Rate_Limit::CACHE_PLUGIN, ];
+        $counts = [];
+
+        foreach ($counter_keys as $key_type => $counter_rec) {
+            $stored_count = Dj_App_Cache::get($counter_rec['key'], $cache_params);
+            $counts[$key_type] = (int) $stored_count;
+        }
+
+        return $counts;
+    }
+
+    /**
      * The params a site would hand the guard for a sign-in: users/auth from one address, at NOW.
      * @param array $req_params
      * @param array $ctx
@@ -375,6 +503,8 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
             'window_seconds' => self::DEFAULT_WINDOW_SECONDS,
             'subnet_max_requests_multiplier' => self::DEFAULT_SUBNET_MAX_REQUESTS_MULTIPLIER,
             'count_successes' => false,
+            'count_first' => true,
+            'refuse_uncounted' => false,
             'over_limit_fake_success' => true,
             'over_limit_reveal' => false,
             'over_limit_http_code' => 503,
@@ -548,6 +678,8 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
             'window_seconds' => self::DEFAULT_WINDOW_SECONDS,
             'subnet_max_requests_multiplier' => self::DEFAULT_SUBNET_MAX_REQUESTS_MULTIPLIER,
             'count_successes' => true,
+            'count_first' => false,
+            'refuse_uncounted' => false,
             'over_limit_fake_success' => false,
             'over_limit_reveal' => false,
             'over_limit_http_code' => 503,
@@ -580,6 +712,8 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
             'window_seconds' => self::DEFAULT_WINDOW_SECONDS,
             'subnet_max_requests_multiplier' => self::DEFAULT_SUBNET_MAX_REQUESTS_MULTIPLIER,
             'count_successes' => false,
+            'count_first' => false,
+            'refuse_uncounted' => false,
             'over_limit_fake_success' => true,
             'over_limit_reveal' => false,
             'over_limit_http_code' => 503,
@@ -778,6 +912,511 @@ class Djebel_Plugin_Rate_Limit_Test extends TestCase
         $stored_count = Dj_App_Cache::get($counter_keys['ip']['key'], $cache_params);
         $this->assertEquals(1, $stored_count);
         $this->assertSame(1200 * self::DEFAULT_SUBNET_MAX_REQUESTS_MULTIPLIER, $counter_keys['subnet']['max_requests']);
+    }
+
+    /**
+     * Pins the budget holding while the requests still run: of three that ask before any of them is
+     * counted, two get a place, and the third is turned away and holds nothing.
+     */
+    public function testCheckTakesAPlaceBeforeTheRequestRuns()
+    {
+        $rate_limit_obj = Djebel_Plugin_Rate_Limit::getInstance();
+        $take_params = [ 'module' => 'users', 'action' => 'auth', 'ip' => '203.0.113.7', 'user_id' => 42, 'now' => self::NOW, 'take' => true, ];
+        Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuthCountFirst' ]);
+
+        try {
+            $first_res_obj = $rate_limit_obj->check($take_params);
+            $second_res_obj = $rate_limit_obj->check($take_params);
+            $third_res_obj = $rate_limit_obj->check($take_params);
+            $counts = $this->readCounts($take_params);
+        } finally {
+            $is_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuthCountFirst' ]);
+        }
+
+        $this->assertFalse($first_res_obj->over_limit);
+        $this->assertSame([ 'ip', 'subnet', 'user', ], array_keys($first_res_obj->places));
+        $this->assertFalse($second_res_obj->over_limit);
+        $this->assertTrue($third_res_obj->over_limit);
+        $this->assertSame('ip', $third_res_obj->over_key);
+        $this->assertSame(2, $third_res_obj->count);
+        $this->assertEmpty($third_res_obj->places);
+        $this->assertSame([ 'ip' => 2, 'subnet' => 2, 'user' => 2, ], $counts, 'the one turned away holds nothing');
+        $this->assertTrue($is_removed, 'the test listener came off');
+    }
+
+    /**
+     * Pins what happens when a counter fills up between the read and the write, which only requests
+     * that arrive together can see: the one that comes too late gives back what it took from the
+     * counters before that one, and says how full it found it.
+     */
+    public function testTakePlacesGivesBackWhatARefusedRequestTook()
+    {
+        $rate_limit_obj = Djebel_Plugin_Rate_Limit::getInstance();
+        $user_params = [ 'module' => 'users', 'action' => 'auth', 'user_id' => 42, 'now' => self::NOW, ];
+        $auth_params = $user_params;
+        $auth_params['ip'] = '203.0.113.7';
+        Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuthCountFirst' ]);
+
+        try {
+            $count_results = $this->countTwoFailures($user_params);
+            $rule = $rate_limit_obj->findRule('users/auth');
+            $key_params = $auth_params;
+            $key_params['rule'] = $rule;
+            $counter_keys = $rate_limit_obj->buildCounterKeys($key_params);
+            $take_params = [ 'counter_keys' => $counter_keys, 'rule' => $rule, 'req_params' => $auth_params, ];
+            $take_res_obj = $rate_limit_obj->takePlaces($take_params);
+            $counts = $this->readCounts($auth_params);
+        } finally {
+            $is_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuthCountFirst' ]);
+        }
+
+        $this->assertTrue($count_results[1]->isSuccess());
+        $this->assertSame('user', $take_res_obj->over_key);
+        $this->assertSame(2, $take_res_obj->count);
+        $this->assertEmpty($take_res_obj->places);
+        $this->assertSame([ 'ip' => 0, 'subnet' => 0, 'user' => 2, ], $counts);
+        $this->assertTrue($is_removed, 'the test listener came off');
+    }
+
+    /**
+     * Pins a success costing nothing on a rule that counts first and counts failures only: the places
+     * of the address, the network and the user all go back.
+     */
+    public function testCountGivesASuccessItsPlacesBack()
+    {
+        $rate_limit_obj = Djebel_Plugin_Rate_Limit::getInstance();
+        $auth_params = [ 'module' => 'users', 'action' => 'auth', 'ip' => '203.0.113.7', 'user_id' => 42, 'now' => self::NOW, ];
+        $take_params = $auth_params;
+        $take_params['take'] = true;
+        $success_params = $auth_params;
+        $success_params['is_success'] = true;
+        Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuthCountFirst' ]);
+
+        try {
+            $check_res_obj = $rate_limit_obj->check($take_params);
+            $running_counts = $this->readCounts($auth_params);
+            $success_params['places'] = $check_res_obj->places;
+            $count_res_obj = $rate_limit_obj->count($success_params);
+            $done_counts = $this->readCounts($auth_params);
+        } finally {
+            $is_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuthCountFirst' ]);
+        }
+
+        $this->assertSame([ 'ip' => 1, 'subnet' => 1, 'user' => 1, ], $running_counts);
+        $this->assertTrue($count_res_obj->isSuccess());
+        $this->assertFalse($count_res_obj->counted);
+        $this->assertSame([ 'ip' => 0, 'subnet' => 0, 'user' => 0, ], $done_counts);
+        $this->assertTrue($is_removed, 'the test listener came off');
+    }
+
+    /**
+     * Pins a failure counted once, by the place it took, and a user the app knows only once the
+     * request has run counted too.
+     */
+    public function testCountKeepsAFailuresPlace()
+    {
+        $rate_limit_obj = Djebel_Plugin_Rate_Limit::getInstance();
+        $take_params = [ 'module' => 'users', 'action' => 'auth', 'ip' => '203.0.113.7', 'now' => self::NOW, 'take' => true, ];
+        $fail_params = [ 'module' => 'users', 'action' => 'auth', 'ip' => '203.0.113.7', 'user_id' => 42, 'now' => self::NOW, 'is_success' => false, ];
+        Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuthCountFirst' ]);
+
+        try {
+            $check_res_obj = $rate_limit_obj->check($take_params);
+            $fail_params['places'] = $check_res_obj->places;
+            $count_res_obj = $rate_limit_obj->count($fail_params);
+            $counts = $this->readCounts($fail_params);
+        } finally {
+            $is_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuthCountFirst' ]);
+        }
+
+        $this->assertSame([ 'ip', 'subnet', ], array_keys($check_res_obj->places));
+        $this->assertTrue($count_res_obj->isSuccess());
+        $this->assertTrue($count_res_obj->counted);
+        $this->assertSame([ 'ip' => 1, 'subnet' => 1, 'user' => 1, ], $counts);
+        $this->assertTrue($is_removed, 'the test listener came off');
+    }
+
+    /**
+     * Pins the count going by what the request turned out to be: one that names no route any more
+     * gets its place back, and one that falls under another rule is counted under that one alone.
+     */
+    public function testCountMovesThePlaceOfARequestOnAnotherRoute()
+    {
+        $rate_limit_obj = Djebel_Plugin_Rate_Limit::getInstance();
+        $auth_params = [ 'module' => 'users', 'action' => 'auth', 'ip' => '203.0.113.7', 'now' => self::NOW, ];
+        $take_params = $auth_params;
+        $take_params['take'] = true;
+        $no_route_params = [ 'module' => '', 'action' => '', 'ip' => '203.0.113.7', 'is_success' => false, ];
+        $other_params = $auth_params;
+        $other_params['action'] = 'list';
+        $moved_params = $other_params;
+        $moved_params['is_success'] = false;
+        Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuthCountFirst' ]);
+
+        try {
+            $first_check_obj = $rate_limit_obj->check($take_params);
+            $no_route_params['places'] = $first_check_obj->places;
+            $no_route_res_obj = $rate_limit_obj->count($no_route_params);
+            $no_route_counts = $this->readCounts($auth_params);
+
+            $second_check_obj = $rate_limit_obj->check($take_params);
+            $moved_params['places'] = $second_check_obj->places;
+            $moved_res_obj = $rate_limit_obj->count($moved_params);
+            $auth_counts = $this->readCounts($auth_params);
+            $other_counts = $this->readCounts($other_params);
+        } finally {
+            $is_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuthCountFirst' ]);
+        }
+
+        $this->assertNotEmpty($first_check_obj->places);
+        $this->assertFalse($no_route_res_obj->counted);
+        $this->assertSame([ 'ip' => 0, 'subnet' => 0, ], $no_route_counts);
+        $this->assertNotEmpty($second_check_obj->places);
+        $this->assertTrue($moved_res_obj->counted);
+        $this->assertSame([ 'ip' => 0, 'subnet' => 0, ], $auth_counts);
+        $this->assertSame([ 'ip' => 1, 'subnet' => 1, ], $other_counts);
+        $this->assertTrue($is_removed, 'the test listener came off');
+    }
+
+    /**
+     * Pins a slow request counted in the window it began in: one that ends in the next window keeps
+     * its old place and spends nothing of the new budget.
+     */
+    public function testCountKeepsASlowRequestInItsWindow()
+    {
+        $rate_limit_obj = Djebel_Plugin_Rate_Limit::getInstance();
+        $window_end = self::NOW + self::DEFAULT_WINDOW_SECONDS;
+        $old_params = [ 'module' => 'users', 'action' => 'auth', 'ip' => '203.0.113.7', 'now' => $window_end - 1, ];
+        $new_params = $old_params;
+        $new_params['now'] = $window_end + 1;
+        $take_params = $old_params;
+        $take_params['take'] = true;
+        $fail_params = $new_params;
+        $fail_params['is_success'] = false;
+        Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuthCountFirst' ]);
+
+        try {
+            $check_res_obj = $rate_limit_obj->check($take_params);
+            $fail_params['places'] = $check_res_obj->places;
+            $count_res_obj = $rate_limit_obj->count($fail_params);
+            $old_counts = $this->readCounts($old_params);
+            $new_counts = $this->readCounts($new_params);
+        } finally {
+            $is_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuthCountFirst' ]);
+        }
+
+        $this->assertTrue($count_res_obj->counted);
+        $this->assertSame([ 'ip' => 1, 'subnet' => 1, ], $old_counts);
+        $this->assertSame([ 'ip' => 0, 'subnet' => 0, ], $new_counts);
+        $this->assertTrue($is_removed, 'the test listener came off');
+    }
+
+    /**
+     * Pins an unblock() while a request runs giving nobody a place too many: the counter the request
+     * gives its place back to is gone, and the budget afterwards is two, not three.
+     */
+    public function testUnblockWhileARequestRunsGivesNobodyOneMore()
+    {
+        $rate_limit_obj = Djebel_Plugin_Rate_Limit::getInstance();
+        $auth_params = [ 'module' => 'users', 'action' => 'auth', 'ip' => '203.0.113.7', 'now' => self::NOW, ];
+        $take_params = $auth_params;
+        $take_params['take'] = true;
+        $success_params = $auth_params;
+        $success_params['is_success'] = true;
+        $unblock_params = [ 'ip' => '203.0.113.7', 'now' => self::NOW, ];
+        Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuthCountFirst' ]);
+
+        try {
+            $running_res_obj = $rate_limit_obj->check($take_params);
+            $unblock_res_obj = $rate_limit_obj->unblock($unblock_params);
+            $success_params['places'] = $running_res_obj->places;
+            $count_res_obj = $rate_limit_obj->count($success_params);
+
+            $first_res_obj = $rate_limit_obj->check($take_params);
+            $second_res_obj = $rate_limit_obj->check($take_params);
+            $third_res_obj = $rate_limit_obj->check($take_params);
+        } finally {
+            $is_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuthCountFirst' ]);
+        }
+
+        $this->assertSame(2, $unblock_res_obj->cleared_count, 'the running request held two places');
+        $this->assertTrue($count_res_obj->isSuccess());
+        $this->assertFalse($first_res_obj->over_limit);
+        $this->assertFalse($second_res_obj->over_limit);
+        $this->assertTrue($third_res_obj->over_limit);
+        $this->assertTrue($is_removed, 'the test listener came off');
+    }
+
+    /**
+     * Pins a place needing both the rule and the caller to ask for it: a check under a rule without
+     * count_first, and one without take, add nothing.
+     */
+    public function testCheckAddsNothingUnlessAPlaceIsAskedFor()
+    {
+        $rate_limit_obj = Djebel_Plugin_Rate_Limit::getInstance();
+        $auth_params = [ 'module' => 'users', 'action' => 'auth', 'ip' => '203.0.113.7', 'now' => self::NOW, ];
+        $take_params = $auth_params;
+        $take_params['take'] = true;
+
+        Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuth' ]);
+
+        try {
+            $plain_rule_res_obj = $rate_limit_obj->check($take_params);
+            $plain_rule_counts = $this->readCounts($auth_params);
+        } finally {
+            $is_plain_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuth' ]);
+        }
+
+        Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuthCountFirst' ]);
+
+        try {
+            $plain_check_res_obj = $rate_limit_obj->check($auth_params);
+            $plain_check_counts = $this->readCounts($auth_params);
+        } finally {
+            $is_first_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuthCountFirst' ]);
+        }
+
+        $this->assertFalse($plain_rule_res_obj->over_limit);
+        $this->assertEmpty($plain_rule_res_obj->places);
+        $this->assertSame([ 'ip' => 0, 'subnet' => 0, ], $plain_rule_counts);
+        $this->assertFalse($plain_check_res_obj->over_limit);
+        $this->assertEmpty($plain_check_res_obj->places);
+        $this->assertSame([ 'ip' => 0, 'subnet' => 0, ], $plain_check_counts);
+        $this->assertTrue($is_plain_removed, 'the test listener came off');
+        $this->assertTrue($is_first_removed, 'the test listener came off');
+    }
+
+    /**
+     * Pins a counter that can't be written: the request passes on a rule that says nothing about it,
+     * and is turned away, holding nothing, on one that sets refuse_uncounted. ACTION_UNCOUNTED hears
+     * of each counter that failed.
+     */
+    public function testCheckRefusesWhatItCantCountWhereTheRuleAsks()
+    {
+        $rate_limit_obj = Djebel_Plugin_Rate_Limit::getInstance();
+        $take_params = [ 'module' => 'users', 'action' => 'auth', 'ip' => '203.0.113.7', 'now' => self::NOW, 'take' => true, ];
+        $rules_listeners = [ 'filterRulesAddExactAuthCountFirst', 'filterRulesAddExactAuthRefuseUncounted', ];
+        $check_results = [];
+        $uncounted_logs = [];
+
+        Dj_App_Hooks::addFilter('app.cache.backend', [ $this, 'filterBackendToFile' ]);
+        Dj_App_Hooks::addFilter('app.cache.dir', [ $this, 'filterCacheDirBelowAFile' ]);
+        Dj_App_Hooks::addAction(Djebel_Plugin_Rate_Limit::ACTION_UNCOUNTED, [ $this, 'recordUncounted' ]);
+
+        try {
+            foreach ($rules_listeners as $rules_listener) {
+                self::$uncounted_log = [];
+                Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, $rules_listener ]);
+                $check_results[] = $rate_limit_obj->check($take_params);
+                $uncounted_logs[] = self::$uncounted_log;
+                $is_rules_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, $rules_listener ]);
+
+                $this->assertTrue($is_rules_removed, 'the test listener came off');
+            }
+        } finally {
+            $is_backend_removed = Dj_App_Hooks::removeFilter('app.cache.backend', [ $this, 'filterBackendToFile' ]);
+            $is_dir_removed = Dj_App_Hooks::removeFilter('app.cache.dir', [ $this, 'filterCacheDirBelowAFile' ]);
+            $is_uncounted_removed = Dj_App_Hooks::removeAction(Djebel_Plugin_Rate_Limit::ACTION_UNCOUNTED, [ $this, 'recordUncounted' ]);
+        }
+
+        $this->assertFalse($check_results[0]->over_limit, 'a rule that says nothing lets it pass');
+        $this->assertEmpty($check_results[0]->places);
+        $this->assertCount(2, $uncounted_logs[0], 'the address and the network');
+        $this->assertSame('ip', $uncounted_logs[0][0]['key_type']);
+        $this->assertSame('users_auth', $uncounted_logs[0][0]['rule']['name']);
+        $this->assertSame('203.0.113.7', $uncounted_logs[0][0]['req_params']['ip']);
+        $this->assertNotEmpty($uncounted_logs[0][0]['code']);
+
+        $this->assertTrue($check_results[1]->over_limit, 'a rule that asks for it turns it away');
+        $this->assertTrue($check_results[1]->is_uncounted);
+        $this->assertSame('ip', $check_results[1]->over_key);
+        $this->assertEmpty($check_results[1]->places);
+        $this->assertCount(1, $uncounted_logs[1], 'the first one that fails is enough');
+        $this->assertTrue($is_backend_removed);
+        $this->assertTrue($is_dir_removed);
+        $this->assertTrue($is_uncounted_removed);
+    }
+
+    /**
+     * Pins a listener on FILTER_IS_COUNTED letting a failure cost nothing, what it gets to decide by,
+     * and one that forgets its return changing nothing: a failure still costs its place.
+     */
+    public function testCountAsksWhetherARequestCounts()
+    {
+        $rate_limit_obj = Djebel_Plugin_Rate_Limit::getInstance();
+        $auth_params = [ 'module' => 'users', 'action' => 'auth', 'ip' => '203.0.113.7', 'now' => self::NOW, ];
+        $take_params = $auth_params;
+        $take_params['take'] = true;
+        $response_res_obj = new Dj_App_Result(false);
+        $fail_params = $auth_params;
+        $fail_params['is_success'] = false;
+        $fail_params['res_obj'] = $response_res_obj;
+        self::$is_counted_log = [];
+        Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuthCountFirst' ]);
+
+        try {
+            $first_check_obj = $rate_limit_obj->check($take_params);
+            $fail_params['places'] = $first_check_obj->places;
+            Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_IS_COUNTED, [ $this, 'filterIsCountedToNo' ]);
+            $free_res_obj = $rate_limit_obj->count($fail_params);
+            $is_no_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_IS_COUNTED, [ $this, 'filterIsCountedToNo' ]);
+            $free_counts = $this->readCounts($auth_params);
+
+            $second_check_obj = $rate_limit_obj->check($take_params);
+            $fail_params['places'] = $second_check_obj->places;
+            Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_IS_COUNTED, [ $this, 'filterIsCountedForgetsItsReturn' ]);
+            $counted_res_obj = $rate_limit_obj->count($fail_params);
+            $is_forgets_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_IS_COUNTED, [ $this, 'filterIsCountedForgetsItsReturn' ]);
+            $counted_counts = $this->readCounts($auth_params);
+        } finally {
+            $is_rules_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuthCountFirst' ]);
+        }
+
+        $this->assertFalse($free_res_obj->counted);
+        $this->assertSame([ 'ip' => 0, 'subnet' => 0, ], $free_counts);
+        $this->assertTrue($counted_res_obj->counted);
+        $this->assertSame([ 'ip' => 1, 'subnet' => 1, ], $counted_counts);
+        $this->assertCount(1, self::$is_counted_log);
+        $this->assertTrue(self::$is_counted_log[0]['is_counted'], 'a failure counts');
+        $this->assertSame('users_auth', self::$is_counted_log[0]['ctx']['rule']['name']);
+        $this->assertSame('203.0.113.7', self::$is_counted_log[0]['ctx']['req_params']['ip']);
+        $this->assertSame($response_res_obj, self::$is_counted_log[0]['ctx']['res_obj']);
+        $this->assertTrue($is_no_removed);
+        $this->assertTrue($is_forgets_removed);
+        $this->assertTrue($is_rules_removed);
+    }
+
+    /**
+     * Pins the way from the guard to the count: the guard takes the places and leaves them on the
+     * request's Result, the count after the response gives a success its places back and takes them
+     * off the Result, and the two place actions hear of both.
+     */
+    public function testGuardRequestHandsThePlacesToTheCount()
+    {
+        $rate_limit_obj = Djebel_Plugin_Rate_Limit::getInstance();
+        $req_obj = Dj_App_Request::getInstance();
+        $response_res_obj = $req_obj->getResult();
+        $auth_params = [ 'module' => 'users', 'action' => 'auth', 'ip' => '203.0.113.50', 'now' => self::NOW, ];
+        $count_ctx = [ 'res_obj' => $response_res_obj, ];
+        self::$place_log = [];
+
+        Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuthCountFirst' ]);
+        Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_REQUEST_PARAMS, [ $this, 'filterRequestParamsAuth' ]);
+        Dj_App_Hooks::addAction(Djebel_Plugin_Rate_Limit::ACTION_PLACE_TAKEN, [ $this, 'recordPlaceTaken' ]);
+        Dj_App_Hooks::addAction(Djebel_Plugin_Rate_Limit::ACTION_PLACE_RETURNED, [ $this, 'recordPlaceReturned' ]);
+
+        try {
+            $goes_on = $rate_limit_obj->guardRequest();
+            $is_count_added = Dj_App_Hooks::removeShutdownAction([ $rate_limit_obj, 'countRequest' ]);
+            $running_counts = $this->readCounts($auth_params);
+            $count_res_obj = $rate_limit_obj->countRequest($count_ctx);
+            $done_counts = $this->readCounts($auth_params);
+            $places_left = $response_res_obj->rate_limit_places;
+        } finally {
+            $response_res_obj->deleteKey('rate_limit_places');
+            $is_rules_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuthCountFirst' ]);
+            $is_params_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_REQUEST_PARAMS, [ $this, 'filterRequestParamsAuth' ]);
+            $is_taken_removed = Dj_App_Hooks::removeAction(Djebel_Plugin_Rate_Limit::ACTION_PLACE_TAKEN, [ $this, 'recordPlaceTaken' ]);
+            $is_returned_removed = Dj_App_Hooks::removeAction(Djebel_Plugin_Rate_Limit::ACTION_PLACE_RETURNED, [ $this, 'recordPlaceReturned' ]);
+        }
+
+        $events = array_column(self::$place_log, 'event');
+
+        $this->assertTrue($goes_on);
+        $this->assertTrue($is_count_added);
+        $this->assertSame([ 'ip' => 1, 'subnet' => 1, ], $running_counts);
+        $this->assertFalse($count_res_obj->counted);
+        $this->assertSame([ 'ip' => 0, 'subnet' => 0, ], $done_counts);
+        $this->assertNull($places_left, 'a second count has nothing to give back');
+        $this->assertSame([ 'taken', 'returned', ], $events);
+        $this->assertSame('203.0.113.50', self::$place_log[0]['ctx']['req_params']['ip']);
+        $this->assertSame('users_auth', self::$place_log[0]['ctx']['rule']['name']);
+        $this->assertSame([ 'ip', 'subnet', ], array_keys(self::$place_log[0]['ctx']['places']));
+        $this->assertSame('203.0.113.50', self::$place_log[1]['ctx']['req_params']['ip']);
+        $this->assertSame(self::$place_log[0]['ctx']['places'], self::$place_log[1]['ctx']['places']);
+        $this->assertTrue($is_rules_removed);
+        $this->assertTrue($is_params_removed);
+        $this->assertTrue($is_taken_removed);
+        $this->assertTrue($is_returned_removed);
+    }
+
+    /**
+     * Pins a dry run on a rule that counts first: a request over the budget goes on without a place,
+     * and its failure is counted all the same, so the count shows how many there were.
+     */
+    public function testGuardRequestInADryRunGoesOnCounting()
+    {
+        $rate_limit_obj = Djebel_Plugin_Rate_Limit::getInstance();
+        $req_obj = Dj_App_Request::getInstance();
+        $response_res_obj = $req_obj->getResult();
+        $auth_params = [ 'module' => 'users', 'action' => 'auth', 'ip' => '203.0.113.50', 'now' => self::NOW, ];
+        $count_ctx = [ 'res_obj' => $response_res_obj, ];
+        $goes_on_log = [];
+        $counted_log = [];
+        self::$blocked_log = [];
+
+        Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuthCountFirstDryRun' ]);
+        Dj_App_Hooks::addFilter(Djebel_Plugin_Rate_Limit::FILTER_REQUEST_PARAMS, [ $this, 'filterRequestParamsAuth' ]);
+        Dj_App_Hooks::addAction(Djebel_Plugin_Rate_Limit::ACTION_BLOCKED, [ $this, 'recordBlocked' ]);
+
+        try {
+            $response_res_obj->status(false);
+
+            for ($i = 0; $i < 4; $i++) {
+                $goes_on_log[] = $rate_limit_obj->guardRequest();
+                $is_count_added = Dj_App_Hooks::removeShutdownAction([ $rate_limit_obj, 'countRequest' ]);
+                $count_res_obj = $rate_limit_obj->countRequest($count_ctx);
+                $counted_log[] = $is_count_added && $count_res_obj->counted;
+            }
+
+            $counts = $this->readCounts($auth_params);
+        } finally {
+            $response_res_obj->status(true);
+            $is_rules_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_RULES, [ $this, 'filterRulesAddExactAuthCountFirstDryRun' ]);
+            $is_params_removed = Dj_App_Hooks::removeFilter(Djebel_Plugin_Rate_Limit::FILTER_REQUEST_PARAMS, [ $this, 'filterRequestParamsAuth' ]);
+            $is_blocked_removed = Dj_App_Hooks::removeAction(Djebel_Plugin_Rate_Limit::ACTION_BLOCKED, [ $this, 'recordBlocked' ]);
+        }
+
+        $this->assertSame([ true, true, true, true, ], $goes_on_log);
+        $this->assertSame([ true, true, true, true, ], $counted_log);
+        $this->assertCount(2, self::$blocked_log, 'the third and the fourth are over');
+        $this->assertTrue(self::$blocked_log[0]['dry_run']);
+        $this->assertSame([ 'ip' => 4, 'subnet' => 4, ], $counts);
+        $this->assertTrue($is_rules_removed);
+        $this->assertTrue($is_params_removed);
+        $this->assertTrue($is_blocked_removed);
+    }
+
+    /**
+     * Pins the answer to a request that can't be counted: a plain failure with 503, even on a rule
+     * that would fake a success or name the limit, since no budget turned it away.
+     */
+    public function testGuardRequestAnswersAnUncountedRequestAsAFailure()
+    {
+        self::$blocked_log = [];
+        Dj_App_Hooks::addFilter('app.cache.backend', [ $this, 'filterBackendToFile' ]);
+        Dj_App_Hooks::addFilter('app.cache.dir', [ $this, 'filterCacheDirBelowAFile' ]);
+        Dj_App_Hooks::addAction(Djebel_Plugin_Rate_Limit::ACTION_BLOCKED, [ $this, 'recordBlocked' ]);
+
+        try {
+            $answer = $this->guardOverTheBudget('filterRulesAddExactAuthRefuseUncounted', '1');
+        } finally {
+            $is_backend_removed = Dj_App_Hooks::removeFilter('app.cache.backend', [ $this, 'filterBackendToFile' ]);
+            $is_dir_removed = Dj_App_Hooks::removeFilter('app.cache.dir', [ $this, 'filterCacheDirBelowAFile' ]);
+            $is_blocked_removed = Dj_App_Hooks::removeAction(Djebel_Plugin_Rate_Limit::ACTION_BLOCKED, [ $this, 'recordBlocked' ]);
+        }
+
+        $this->assertSame('app_exit_intercepted', $answer['exit_msg']);
+        $this->assertFalse($answer['decoded']['status']);
+        $this->assertStringContainsString('Request failed', $answer['decoded']['msg']);
+        $this->assertArrayNotHasKey('code', $answer['decoded']);
+        $this->assertSame(503, $answer['answered']['http_code']);
+        $this->assertEmpty($answer['answered']['headers']);
+        $this->assertFalse($answer['is_count_added']);
+        $this->assertTrue(self::$blocked_log[0]['is_uncounted']);
+        $this->assertTrue($is_backend_removed);
+        $this->assertTrue($is_dir_removed);
+        $this->assertTrue($is_blocked_removed);
     }
 
     /**

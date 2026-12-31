@@ -33,7 +33,12 @@ loads, not from an init listener of its own, which would run too late.
    shape it, such as a site that answers in its own format.
 4. A request it lets through is counted once the client has the response, from an `app/shutdown`
    listener, with how the request went: the request's Result (`Dj_App_Request::getResult()`), which
-   the site marks false for a failure its response code does not carry.
+   the site marks false for a failure its response code does not carry. Under a rule with
+   `count_first` the request was counted already, and one that shouldn't count is taken out again:
+   see [Counting first](#counting-first).
+   `app.plugin.rate_limit.filter.is_counted` gets yes or no, and `rule`, `req_params` and `res_obj`
+   (the request's Result) in `$ctx`. A site says no there for a failure that is not the caller's, such
+   as a fault of its own. A listener that returns nothing changes nothing.
 
 ```php
 Dj_App_Hooks::addFilter('app.plugin.rate_limit.filter.request_params', [ $my_obj, 'filterRateLimitParams' ]);
@@ -48,6 +53,36 @@ public function filterRateLimitParams($req_params, $ctx = [])
     return $new_params;
 }
 ```
+
+## Counting first
+
+Requests that arrive together all read the same count, so counting only after the answer lets more of
+them through than the budget has. A rule with `count_first = 1` counts a request before it runs: it
+takes a place in the budget, and one that finds no place left is turned away. After the answer the
+place stays taken, or goes back when the request doesn't count, such as a right password under a rule
+that counts failures only. The shipped `sign_in` rule has it on, and every other rule off:
+
+- The budget is exact, however many requests arrive at once and from however many addresses for one user.
+- A request whose process is killed has been counted.
+- **More people than the budget who sign in from one address in the same moment have to try again.** With
+  a budget of 20, the 21st waits until one of the others has its answer. They get the answer that
+  anybody over the limit gets, a fake success included where the rule asks for one.
+
+`sign_in.count_first = 0` in the site's `app.ini` switches it off.
+
+A counter that can't be written, on a full disk for example, is logged, and the request goes on as if it
+had been counted. `refuse_uncounted = 1` beside `count_first` turns it away instead, with "Request
+failed" and 503. Nobody can sign in then until the counters work again.
+
+| Hook | Fires | Gets |
+|---|---|---|
+| `app.plugin.rate_limit.action.place_taken` | before a request runs that holds its places | `req_params`, `rule`, `places` |
+| `app.plugin.rate_limit.action.place_returned` | after the answer, when places went back | `req_params`, `places` |
+| `app.plugin.rate_limit.action.uncounted` | for each counter that can't be written, under any rule | `req_params`, `rule`, `key_type` (`ip`, `subnet` or `user`), `code` |
+
+`places` has one entry for each counter, under the same three names, and `rule` is empty for a request
+that names no route after its answer. A request turned away by `refuse_uncounted` fires
+`app.plugin.rate_limit.action.blocked` too, with `is_uncounted` set.
 
 ## A dry run
 
@@ -78,6 +113,21 @@ if (!empty($check_res_obj->over_limit)) {
 // After the response: records the request.
 $req_params['is_success'] = $is_success;
 $count_res_obj = $rate_limit_obj->count($req_params);
+```
+
+These two calls leave the gap that [counting first](#counting-first) closes. Under a rule with
+`count_first`, ask for the place and hand it on:
+
+```php
+$check_params = $req_params;
+$check_params['take'] = true;
+$check_res_obj = $rate_limit_obj->check($check_params);
+
+// ... the route runs, unless over_limit is set
+
+$req_params['is_success'] = $is_success;
+$req_params['places'] = $check_res_obj->places;
+$count_res_obj = $rate_limit_obj->count($req_params);   // for each check that took places, or they stay taken
 ```
 
 The caller decides what over the limit looks like: an error, or a fake success where the rule sets
@@ -114,6 +164,8 @@ Each rule has a name and these fields, written as the name, a dot and the field
 | `window_seconds` | the window's length |
 | `subnet_max_requests_multiplier` | a subnet (/24 for IPv4, /64 for IPv6) gets this many times `max_requests` |
 | `count_successes` | a successful request spends the budget too; off, only failures count |
+| `count_first` | a request is counted before it runs, and taken out again when it shouldn't count |
+| `refuse_uncounted` | with `count_first`, a request that can't be counted is turned away; off, it goes on |
 | `over_limit_fake_success` | over the limit, the caller answers with a fake success |
 | `over_limit_http_code` | over the limit, the HTTP status, 400 to 599; 503 when left out or outside that range |
 | `over_limit_reveal` | over the limit, the answer names the limit and sends `Retry-After`; off, it says only that the request failed |
@@ -138,6 +190,7 @@ count_successes = 1
 sign_in.pattern = "*/auth|*/login"
 sign_in.max_requests = 20
 sign_in.count_successes = 0
+sign_in.count_first = 1
 sign_in.over_limit_fake_success = 1
 
 any.pattern = "*"
@@ -146,7 +199,7 @@ any.max_requests = 1200
 
 | Rule | Patterns | `max_requests` | Counts |
 |---|---|---|---|
-| `sign_in` | `*/auth`, `*/login` | 20 | failures, fake success |
+| `sign_in` | `*/auth`, `*/login` | 20 | failures, counted first, fake success |
 | `any` | `*` | 1200 | every request |
 
 When the file cannot be read, it is logged with the code `app.plugin.rate_limit.rules_unreadable`,
@@ -238,9 +291,12 @@ $unblock_res_obj = $rate_limit_obj->unblock($unblock_params);   // cleared_count
 ## Requirements
 
 PHP 7.4 or later, and djebel's core: `Dj_App_Hooks`, `Dj_App_String_Util::matchesPattern()`,
-`Dj_App_Util::getField()` and `isEnabled()`, `Dj_App_Cache` with `increment()` and a `remove()`
-whose Result says in `removed` whether an entry was there, `Dj_App_Request` with `getUserIP()` and
-`getResult()`, the `app/shutdown` context, `Dj_App_Result`, `Dj_App_Log`.
+`Dj_App_Util::getField()` and `isEnabled()`, `Dj_App_Cache` with an `increment()` that takes `by` and
+a `remove()` whose Result says in `removed` whether an entry was there, `Dj_App_Request` with
+`getUserIP()` and `getResult()`, the `app/shutdown` context, `Dj_App_Result`, `Dj_App_Log`.
+
+**Update djebel's core before this plugin, or both together.** An older `increment()` doesn't know `by`
+and adds one where a place should go back, so each right password would cost two.
 
 ## Tests
 

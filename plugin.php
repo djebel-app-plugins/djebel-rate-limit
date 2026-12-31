@@ -24,6 +24,7 @@ license: gpl2
 //   $check_res_obj = $rate_limit_obj->check($req_params);   // over_limit, over_key, rule, count
 //   $count_res_obj = $rate_limit_obj->count($req_params);   // after the response, with is_success
 // $req_params: module, sub_module (optional), action, ip, user_id (optional), is_success (count).
+// On a rule with count_first: take for check(), then the places it hands back for count().
 
 // Priority 1, ahead of the default 20, so a request over its budget is turned away before any
 // other plugin's init listener acts on it, a sign-in form handling the POST say.
@@ -48,7 +49,11 @@ class Djebel_Plugin_Rate_Limit
     const FILTER_REQUEST_PARAMS = 'app.plugin.rate_limit.filter.request_params';
     const FILTER_OVER_LIMIT_ANSWER = 'app.plugin.rate_limit.filter.over_limit_answer';
     const FILTER_ALLOWED_IPS = 'app.plugin.rate_limit.filter.allowed_ips';
+    const FILTER_IS_COUNTED = 'app.plugin.rate_limit.filter.is_counted';
     const ACTION_BLOCKED = 'app.plugin.rate_limit.action.blocked';
+    const ACTION_PLACE_TAKEN = 'app.plugin.rate_limit.action.place_taken';
+    const ACTION_PLACE_RETURNED = 'app.plugin.rate_limit.action.place_returned';
+    const ACTION_UNCOUNTED = 'app.plugin.rate_limit.action.uncounted';
 
     // The cache dir the counters live in, so removeAll() on it clears every counter and nothing
     // else.
@@ -114,6 +119,8 @@ class Djebel_Plugin_Rate_Limit
      * the route the request params name, answers a caller over it, and counts an allowed request
      * once the client has the response. A request whose params name no route is the site's to leave alone. Over the
      * limit, ACTION_BLOCKED fires first; in a dry run the request then goes on, and is counted.
+     * On a rule with count_first the request holds its place in the budget from here on, and the count
+     * after the response settles it.
      * An allowed address, getAllowedIps(), is neither checked nor counted.
      * @param array $ctx
      * @return bool true when the request goes on
@@ -130,7 +137,9 @@ class Djebel_Plugin_Rate_Limit
             return true;
         }
 
-        $check_res_obj = $this->check($req_params);
+        $check_params = $req_params;
+        $check_params['take'] = true;
+        $check_res_obj = $this->check($check_params);
 
         if ($check_res_obj->isError()) {
             return true;
@@ -154,6 +163,7 @@ class Djebel_Plugin_Rate_Limit
                 'retry_after' => $check_res_obj->retry_after,
                 'dry_run' => $is_dry_run,
                 'is_first' => $is_first,
+                'is_uncounted' => $check_res_obj->is_uncounted,
             ];
 
             // Only the first request the budget turns away in its window is logged, so a caller who
@@ -178,6 +188,13 @@ class Djebel_Plugin_Rate_Limit
             $this->answerOverLimit($blocked_ctx);
 
             return false;
+        }
+
+        // The request's Result is what reaches countRequest() after the response.
+        if (!empty($check_res_obj->places)) {
+            $req_obj = Dj_App_Request::getInstance();
+            $response_res_obj = $req_obj->getResult();
+            $response_res_obj->rate_limit_places = $check_res_obj->places;
         }
 
         Dj_App_Hooks::addShutdownAction([$this, 'countRequest']);
@@ -221,14 +238,21 @@ class Djebel_Plugin_Rate_Limit
      * seconds left in the window. The answer is JSON for a headless or AJAX request and a plain page
      * otherwise, the way djebel answers a missing page. A JSON request under a rule that asks for
      * one gets a fake success instead, so a brute-force tool cannot tell a block from a real answer;
-     * a page has no answer to fake. FILTER_OVER_LIMIT_ANSWER gets res_obj, http_code and headers to
+     * a page has no answer to fake. A request turned away because it couldn't be counted always gets the
+     * plain message and 503. FILTER_OVER_LIMIT_ANSWER gets res_obj, http_code and headers to
      * shape it, such as a site that answers in its own format. Sends the answer and exits.
-     * @param array $params rule, req_params, over_key, count, retry_after, dry_run
+     * @param array $params rule, req_params, over_key, count, retry_after, dry_run, is_uncounted
      * @return void
      */
     public function answerOverLimit($params = [])
     {
         $rule = Dj_App_Util::getField('rule', $params, []);
+
+        // No budget turned it away, so the rule's answers to a caller over the limit would be untrue.
+        if (!empty($params['is_uncounted'])) {
+            $rule = [];
+        }
+
         $retry_after = Dj_App_Util::getField('retry_after', $params, 0);
         $req_obj = Dj_App_Request::getInstance();
         $is_json = Dj_App_Env::isHeadless() || $req_obj->isAjax();
@@ -297,7 +321,8 @@ class Djebel_Plugin_Rate_Limit
 
     /**
      * Counts a request once the client has the response, from the app/shutdown listener
-     * guardRequest() adds: the request's params again, with how the request went.
+     * guardRequest() adds: the request's params again, with how the request went and the places it
+     * holds. Those come off the request's Result, so none is given back twice.
      * @param array $ctx res_obj, the request's Result, and http_code
      * @return Dj_App_Result as count() reports it
      */
@@ -312,6 +337,9 @@ class Djebel_Plugin_Rate_Limit
 
         $req_params = $this->getRequestParams($count_ctx);
         $req_params['is_success'] = $response_res_obj->isSuccess();
+        $req_params['res_obj'] = $response_res_obj;
+        $req_params['places'] = $response_res_obj->rate_limit_places;
+        $response_res_obj->deleteKey('rate_limit_places');
         $count_res_obj = $this->count($req_params);
 
         return $count_res_obj;
@@ -399,13 +427,17 @@ class Djebel_Plugin_Rate_Limit
     }
 
     /**
-     * Whether a request may run: reads the caller's counters for the route's rule, and adds
-     * nothing. Over is a count that has reached the budget, since the counters hold the hits
-     * already made.
-     * @param array $params module, sub_module, action, ip, user_id, now
+     * Whether a request may run: reads the caller's counters for the route's rule. Over is a count
+     * that has reached the budget, since the counters hold the hits already made.
+     * It adds nothing, unless the caller asks to take a place and the rule has count_first. The
+     * places then belong to the request, and go to count() with how it went.
+     * @param array $params module, sub_module, action, ip, user_id, now; take, to hold a place in the
+     *                      budget from now on
      * @return Dj_App_Result over_limit, over_key (ip, subnet, user or ''), rule (with its name),
      *                       count, max_requests and retry_after (the counter that went over and
-     *                       the seconds left in its window, 0 when none did)
+     *                       the seconds left in its window, 0 when none did), places (key type =>
+     *                       the counter a place was taken in, [] when none was), is_uncounted (over
+     *                       only because that counter can't be written and the rule refuses that)
      */
     public function check($params = [])
     {
@@ -416,6 +448,8 @@ class Djebel_Plugin_Rate_Limit
         $res_obj->count = 0;
         $res_obj->max_requests = 0;
         $res_obj->retry_after = 0;
+        $res_obj->places = [];
+        $res_obj->is_uncounted = false;
 
         $route = $this->buildRoute($params);
 
@@ -439,30 +473,200 @@ class Djebel_Plugin_Rate_Limit
 
         $counter_keys = $this->buildCounterKeys($key_params);
         $cache_params = [ 'plugin' => Djebel_Plugin_Rate_Limit::CACHE_PLUGIN, ];
+        $over_key = '';
+        $count = 0;
 
+        // Read before a place is taken, so a caller who is over costs no write.
         foreach ($counter_keys as $key_type => $counter_rec) {
             $stored_count = Dj_App_Cache::get($counter_rec['key'], $cache_params);
             $count = (int) $stored_count;
 
             if ($count >= $counter_rec['max_requests']) {
-                $res_obj->over_limit = true;
-                $res_obj->over_key = $key_type;
-                $res_obj->count = $count;
-                $res_obj->max_requests = $counter_rec['max_requests'];
-                $res_obj->retry_after = $counter_rec['ttl'];
+                $over_key = $key_type;
 
                 break;
             }
+        }
+
+        $is_taking = !empty($params['take']) && !empty($rule['count_first']);
+
+        if (empty($over_key) && $is_taking) {
+            $take_params = [
+                'counter_keys' => $counter_keys,
+                'rule' => $rule,
+                'req_params' => $params,
+            ];
+
+            $take_res_obj = $this->takePlaces($take_params);
+            $over_key = $take_res_obj->over_key;
+            $count = $take_res_obj->count;
+            $res_obj->places = $take_res_obj->places;
+            $res_obj->is_uncounted = $take_res_obj->is_uncounted;
+        }
+
+        if (!empty($over_key)) {
+            $res_obj->over_limit = true;
+            $res_obj->over_key = $over_key;
+            $res_obj->count = $count;
+            $res_obj->max_requests = $counter_keys[$over_key]['max_requests'];
+            $res_obj->retry_after = $counter_keys[$over_key]['ttl'];
         }
 
         return $res_obj;
     }
 
     /**
+     * Takes a request's place in each of its counters before the request runs. Requests that arrive
+     * together all read the same count, but no two of them get the same place. One that finds a
+     * counter full is turned away and holds nothing, and so is one a counter can't be written for, where
+     * the rule has refuse_uncounted. ACTION_PLACE_TAKEN fires for a request that holds its places.
+     * @param array $params counter_keys (as buildCounterKeys() returns them), rule, req_params
+     * @return Dj_App_Result places (key type => counter, [] for a request turned away), over_key (the
+     *                       counter that turned it away, '' when none did), count (the hits it already
+     *                       held), is_uncounted (it could not be written)
+     */
+    public function takePlaces($params = [])
+    {
+        $res_obj = new Dj_App_Result(true);
+        $res_obj->over_key = '';
+        $res_obj->count = 0;
+        $res_obj->is_uncounted = false;
+
+        $rule = $params['rule'];
+        $req_params = $params['req_params'];
+        $places = [];
+
+        foreach ($params['counter_keys'] as $key_type => $counter_rec) {
+            $add_params = [
+                'counter_rec' => $counter_rec,
+                'key_type' => $key_type,
+                'rule' => $rule,
+                'req_params' => $req_params,
+            ];
+
+            $add_res_obj = $this->addToCounter($add_params);
+
+            if ($add_res_obj->isError()) {
+                if (empty($rule['refuse_uncounted'])) {
+                    continue;
+                }
+
+                $res_obj->over_key = $key_type;
+                $res_obj->is_uncounted = true;
+
+                break;
+            }
+
+            $places[$key_type] = $counter_rec;
+
+            if ($add_res_obj->count > $counter_rec['max_requests']) {
+                $res_obj->over_key = $key_type;
+                $res_obj->count = $add_res_obj->count - 1;
+
+                break;
+            }
+        }
+
+        $place_params = [
+            'places' => $places,
+            'rule' => $rule,
+            'req_params' => $req_params,
+        ];
+
+        if (!empty($res_obj->over_key)) {
+            // Best effort: one that can't be given back is logged, and free again when its window ends.
+            $this->returnPlaces($place_params);
+        } elseif (!empty($places)) {
+            $res_obj->places = $places;
+            Dj_App_Hooks::doAction(Djebel_Plugin_Rate_Limit::ACTION_PLACE_TAKEN, $place_params);
+        }
+
+        return $res_obj;
+    }
+
+    /**
+     * Gives places back to the counters they were taken in.
+     * @param array $params places (as check() returns them), rule, req_params
+     * @return Dj_App_Result places, those given back; status false when one could not be
+     */
+    public function returnPlaces($params = [])
+    {
+        $res_obj = new Dj_App_Result(true);
+        $returned_places = [];
+
+        foreach ($params['places'] as $key_type => $place) {
+            $give_params = [
+                'counter_rec' => $place,
+                'key_type' => $key_type,
+                'by' => -1,
+                'rule' => $params['rule'],
+                'req_params' => $params['req_params'],
+            ];
+
+            $give_res_obj = $this->addToCounter($give_params);
+
+            if ($give_res_obj->isError()) {
+                $res_obj->status(false);
+                $res_obj->code(Djebel_Plugin_Rate_Limit::CODE_COUNT_FAILED);
+
+                continue;
+            }
+
+            $returned_places[$key_type] = $place;
+        }
+
+        $res_obj->places = $returned_places;
+
+        return $res_obj;
+    }
+
+    /**
+     * Adds to one counter, or gives back with a negative by. A counter that can't be written is logged,
+     * and ACTION_UNCOUNTED fires for it.
+     * @param array $params counter_rec (one of those buildCounterKeys() returns), key_type, by (1 when
+     *                      left out), rule, req_params
+     * @return Dj_App_Result count, the counter's new count
+     */
+    public function addToCounter($params = [])
+    {
+        $counter_rec = $params['counter_rec'];
+
+        $inc_params = [
+            'plugin' => Djebel_Plugin_Rate_Limit::CACHE_PLUGIN,
+            'ttl' => $counter_rec['ttl'],
+            'by' => empty($params['by']) ? 1 : $params['by'],
+        ];
+
+        $inc_res_obj = Dj_App_Cache::increment($counter_rec['key'], $inc_params);
+
+        if ($inc_res_obj->isError()) {
+            $log_data = [ 'code' => $inc_res_obj->code, 'key_type' => $params['key_type'], 'msg' => $inc_res_obj->msg, ];
+
+            Dj_App_Log::error($log_data, __METHOD__);
+
+            $uncounted_ctx = [
+                'req_params' => $params['req_params'],
+                'rule' => $params['rule'],
+                'key_type' => $params['key_type'],
+                'code' => $inc_res_obj->code,
+            ];
+
+            Dj_App_Hooks::doAction(Djebel_Plugin_Rate_Limit::ACTION_UNCOUNTED, $uncounted_ctx);
+        }
+
+        return $inc_res_obj;
+    }
+
+    /**
      * Records one request against the caller's counters. A success counts only where the rule
      * sets count_successes, so a person who gets it right is never limited on a guarded route.
      * Counting is best effort: a store that fails is logged and never fails the request.
-     * @param array $params module, sub_module, action, ip, user_id, is_success, now
+     * A place the request holds is its count already: it stays when the request spends that counter,
+     * and goes back when it doesn't. Only what holds no place yet is added, such as a user known only
+     * now. A request with places is counted in the window it began in, however long it took.
+     * ACTION_PLACE_RETURNED fires for the places that went back.
+     * @param array $params module, sub_module, action, ip, user_id, is_success, now; places, as check()
+     *                      returned them; res_obj, the request's Result, for FILTER_IS_COUNTED
      * @return Dj_App_Result counted (whether anything was recorded); status false when a
      *                       counter could not be written
      */
@@ -471,57 +675,116 @@ class Djebel_Plugin_Rate_Limit
         $res_obj = new Dj_App_Result();
         $res_obj->counted = false;
 
+        $places = empty($params['places']) ? [] : $params['places'];
+        $rule = [];
+        $counter_keys = [];
         $route = $this->buildRoute($params);
 
         if (empty($route)) {
             $res_obj->msg('A route needs a module and an action');
             $res_obj->code(Djebel_Plugin_Rate_Limit::CODE_NO_ROUTE);
-
-            return $res_obj;
-        }
-
-        $rule = $this->findRule($route);
-        $res_obj->status(true);
-
-        if (empty($rule)) {
-            return $res_obj;
-        }
-
-        $is_success = !empty($params['is_success']);
-
-        if ($is_success && empty($rule['count_successes'])) {
-            return $res_obj;
+        } else {
+            $rule = $this->findRule($route);
+            $res_obj->status(true);
         }
 
         $key_params = $params;
         $key_params['rule'] = $rule;
 
-        $counter_keys = $this->buildCounterKeys($key_params);
+        if (!empty($rule) && $this->isCounted($key_params)) {
+            if (!empty($places)) {
+                $first_place = reset($places);
+                $key_params['now'] = $first_place['now'];
+            }
 
-        if (empty($counter_keys)) {
-            return $res_obj;
+            $counter_keys = $this->buildCounterKeys($key_params);
         }
 
-        foreach ($counter_keys as $key_type => $counter_rec) {
-            $inc_params = [
-                'plugin' => Djebel_Plugin_Rate_Limit::CACHE_PLUGIN,
-                'ttl' => $counter_rec['ttl'],
-            ];
+        $unspent_places = [];
 
-            $inc_res_obj = Dj_App_Cache::increment($counter_rec['key'], $inc_params);
+        foreach ($places as $key_type => $place) {
+            $counter_key = empty($counter_keys[$key_type]) ? '' : $counter_keys[$key_type]['key'];
 
-            if ($inc_res_obj->isError()) {
-                $log_data = [ 'code' => $inc_res_obj->code, 'key_type' => $key_type, 'msg' => $inc_res_obj->msg, ];
-
-                Dj_App_Log::error($log_data, __METHOD__);
-                $res_obj->status(false);
-                $res_obj->code(Djebel_Plugin_Rate_Limit::CODE_COUNT_FAILED);
+            // Strict: == reads two hashes such as 0e12 and 0e34 as the same number, zero.
+            if ($counter_key === $place['key']) {
+                $res_obj->counted = true;
+                unset($counter_keys[$key_type]);
+            } else {
+                $unspent_places[$key_type] = $place;
             }
         }
 
-        $res_obj->counted = true;
+        if (!empty($unspent_places)) {
+            $return_params = [
+                'places' => $unspent_places,
+                'rule' => $rule,
+                'req_params' => $params,
+            ];
+
+            $return_res_obj = $this->returnPlaces($return_params);
+
+            if ($return_res_obj->isError()) {
+                $res_obj->status(false);
+                $res_obj->code($return_res_obj->code);
+            }
+
+            if (!empty($return_res_obj->places)) {
+                $returned_ctx = [
+                    'req_params' => $params,
+                    'places' => $return_res_obj->places,
+                ];
+
+                Dj_App_Hooks::doAction(Djebel_Plugin_Rate_Limit::ACTION_PLACE_RETURNED, $returned_ctx);
+            }
+        }
+
+        foreach ($counter_keys as $key_type => $counter_rec) {
+            $add_params = [
+                'counter_rec' => $counter_rec,
+                'key_type' => $key_type,
+                'rule' => $rule,
+                'req_params' => $params,
+            ];
+
+            $add_res_obj = $this->addToCounter($add_params);
+
+            if ($add_res_obj->isError()) {
+                $res_obj->status(false);
+                $res_obj->code(Djebel_Plugin_Rate_Limit::CODE_COUNT_FAILED);
+            }
+
+            $res_obj->counted = true;
+        }
 
         return $res_obj;
+    }
+
+    /**
+     * Whether a request spends its budget, now that it has run: a failure does, and a success where the
+     * rule sets count_successes. FILTER_IS_COUNTED can say otherwise, such as for a fault of the site's
+     * own; a listener that returns nothing changes nothing.
+     * @param array $params the request's params as count() gets them, and rule
+     * @return bool
+     */
+    public function isCounted($params = [])
+    {
+        $rule = $params['rule'];
+        $is_counted = empty($params['is_success']) || !empty($rule['count_successes']);
+
+        $counted_ctx = [
+            'rule' => $rule,
+            'req_params' => $params,
+            'res_obj' => empty($params['res_obj']) ? null : $params['res_obj'],
+        ];
+
+        $filtered_is_counted = Dj_App_Hooks::applyFilter(Djebel_Plugin_Rate_Limit::FILTER_IS_COUNTED, $is_counted, $counted_ctx);
+
+        // Null would read as no, and every failure would then be free.
+        if (!is_null($filtered_is_counted)) {
+            $is_counted = !empty($filtered_is_counted);
+        }
+
+        return $is_counted;
     }
 
     /**
@@ -530,17 +793,18 @@ class Djebel_Plugin_Rate_Limit
      * then by the rules filter, each merged over the defaults (the
      * file's, overridden by the site's, then by the defaults filter), so a rule sets only what
      * differs. Each comes back with int max_requests, window_seconds and
-     * subnet_max_requests_multiplier, boolean count_successes, over_limit_fake_success,
-     * over_limit_reveal and dry_run, and an over_limit_http_code from 400 to 599, however the file or
-     * a listener spelled them. A rule without a pattern or a budget limits
+     * subnet_max_requests_multiplier, boolean count_successes, count_first, refuse_uncounted,
+     * over_limit_fake_success, over_limit_reveal and dry_run, and an over_limit_http_code from 400
+     * to 599, however the file or a listener spelled them. A rule without a pattern or a budget limits
      * nothing and is left out, so a listener switches a rule off with a max_requests of 0; one
      * left without a positive window or multiplier is left out too.
      * A defaults file that cannot be read, or holds nothing, is logged; FALLBACK_DEFAULTS then
      * stands in for its defaults section, and the filter's rules are all that is left.
      * @param array $ctx route; rules_file, a file in DEFAULT_RULES_FILE's layout read in its place
      * @return array rule name => pattern, max_requests, window_seconds,
-     *               subnet_max_requests_multiplier, count_successes, over_limit_fake_success,
-     *               over_limit_reveal, over_limit_http_code, dry_run
+     *               subnet_max_requests_multiplier, count_successes, count_first,
+     *               refuse_uncounted, over_limit_fake_success, over_limit_reveal,
+     *               over_limit_http_code, dry_run
      */
     public function getRules($ctx = [])
     {
@@ -616,10 +880,14 @@ class Djebel_Plugin_Rate_Limit
             }
 
             $count_successes = Dj_App_Util::getField('count_successes', $merged_rule);
+            $count_first = Dj_App_Util::getField('count_first', $merged_rule);
+            $refuse_uncounted = Dj_App_Util::getField('refuse_uncounted', $merged_rule);
             $over_limit_fake_success = Dj_App_Util::getField('over_limit_fake_success', $merged_rule);
             $over_limit_reveal = Dj_App_Util::getField('over_limit_reveal', $merged_rule);
             $dry_run = Dj_App_Util::getField('dry_run', $merged_rule);
             $is_count_successes = Dj_App_Util::isEnabled($count_successes);
+            $is_count_first = Dj_App_Util::isEnabled($count_first);
+            $is_refuse_uncounted = Dj_App_Util::isEnabled($refuse_uncounted);
             $is_over_limit_fake_success = Dj_App_Util::isEnabled($over_limit_fake_success);
             $is_over_limit_reveal = Dj_App_Util::isEnabled($over_limit_reveal);
             $is_dry_run = Dj_App_Util::isEnabled($dry_run);
@@ -636,6 +904,8 @@ class Djebel_Plugin_Rate_Limit
                 'window_seconds' => $window_seconds,
                 'subnet_max_requests_multiplier' => $subnet_max_requests_multiplier,
                 'count_successes' => $is_count_successes,
+                'count_first' => $is_count_first,
+                'refuse_uncounted' => $is_refuse_uncounted,
                 'over_limit_fake_success' => $is_over_limit_fake_success,
                 'over_limit_reveal' => $is_over_limit_reveal,
                 'over_limit_http_code' => $over_limit_http_code,
@@ -793,7 +1063,7 @@ class Djebel_Plugin_Rate_Limit
      * a fresh count when the window rolls. Each key is a hash of that name, ready to hand to the
      * cache, and lives until its window ends.
      * @param array $params rule (as findRule() returns it), ip, user_id, now
-     * @return array key type => key, max_requests, ttl; [] without a rule
+     * @return array key type => key, max_requests, ttl, now (the time they are for); [] without a rule
      */
     public function buildCounterKeys($params = [])
     {
@@ -826,12 +1096,14 @@ class Djebel_Plugin_Rate_Limit
                 'key' => $ip_key,
                 'max_requests' => $max_requests,
                 'ttl' => $ttl,
+                'now' => $now,
             ];
 
             $counter_keys['subnet'] = [
                 'key' => $subnet_counter_key,
                 'max_requests' => $subnet_max_requests,
                 'ttl' => $ttl,
+                'now' => $now,
             ];
         }
 
@@ -845,6 +1117,7 @@ class Djebel_Plugin_Rate_Limit
                 'key' => $user_key,
                 'max_requests' => $max_requests,
                 'ttl' => $ttl,
+                'now' => $now,
             ];
         }
 
